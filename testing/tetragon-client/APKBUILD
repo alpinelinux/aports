@@ -1,61 +1,93 @@
-# Maintainer: Hoang Nguyen <folliekazetani@protonmail.com>
+maintainer="Hoang Nguyen <folliekazetani@protonmail.com>"
 pkgname=tetragon-client
-pkgver=1.1.2
-pkgrel=17
+pkgver=1.8.0
+pkgrel=0
 pkgdesc="CLI client for eBPF-based Security Observability and Runtime Enforcement"
 url="https://github.com/cilium/tetragon"
-arch="x86_64 aarch64" # fails to build on other platforms
+# The only supported architectures
+# (check bpf/include/vmlinux.h file for the list)
+arch="x86_64 aarch64"
 license="Apache-2.0"
-makedepends="go"
-checkdepends="linux-headers"
+makedepends="go bash clang linux-headers"
 subpackages="
+	tetragon
+	tetragon-openrc:openrc
 	$pkgname-bash-completion
 	$pkgname-fish-completion
 	$pkgname-zsh-completion
 	"
-source="$pkgname-$pkgver.tar.gz::https://github.com/cilium/tetragon/archive/refs/tags/v$pkgver.tar.gz"
+source="
+	$pkgname-$pkgver.tar.gz::https://github.com/cilium/tetragon/archive/refs/tags/v$pkgver.tar.gz
+	tetragon.confd
+	tetragon.initd
+	"
 builddir="$srcdir/tetragon-$pkgver"
 
 build() {
-	go build -v \
-		-ldflags "-X github.com/cilium/tetragon/pkg/version.Version=v$pkgver" \
-		./cmd/tetra
+	for prog in tetra tetragon; do
+		go build -v \
+			-ldflags "-X github.com/cilium/tetragon/pkg/version.Version=v$pkgver -X github.com/cilium/tetragon/pkg/version.Name=tetragon" \
+			./cmd/$prog
+	done
 
 	for shell in bash fish zsh; do
 		./tetra completion $shell > tetra.$shell
 	done
+
+	# Compile bpf programs (needed for tetragon binary)
+	make -C bpf all
+
+	# Compile helper programs used in check phase
+	make -C contrib/tester-progs test-helper raisesigkill
 }
 
 check() {
-	# Some tests access example files inside the repo, so no -trimpath.
-	# /tests/e2e: only run unittest
+	# Tests access files inside the repo relative to runtime.Caller(), so no -trimpath.
 	# /bpf/tests: requires root privilege to run
-	# /pkg/reader/proc: read process name at PID 1
-	# /pkg/selectors: read values in kernel Pid namespace
-	# /pkg/alignchecker: fails to build bpf/objs/bpf_alignchecker.o
-	# /pkg/sensors/{tracing,exec}, /pkg/{tracepoint,btf,bugtool}: try to access /sys/kernel
+	# /cmd/tetragon: tests timeout while starting tetragon process
+	# /tests/e2e: we only run unittest
+	# /pkg/bugtool, /pkg/policyconf/test: requires bpftool program, needs access to /sys/fs/bpf
+	# /pkg/cgtracker/test: tries to create subdir /sys/fs/bpf/testcgtracker-test
+	# /pkg/pidfile: tries to create /var/run/tetragon directory
+	# /pkg/sensors/{exec,test,tracing}: tries to create subdir inside /sys/fs/bpf/
 	# /pkg/sensors/exec/procevents, /pkg/cgroups: fail on CI (lacking cgroup controller "pids")
-	# /pkg/pidfile: try to create /var/run/tetragon directory
+	# /pkg/tracepoint: tries to access /sys/kernel/debug/tracing/events/task/task_newtask/format
+	# /contrib/verify: verify the existence of /var/lib/tetragon
+	# TestProcessCgroup: fails to create cgroup map
+	# TestGetPid1Status: reads /proc/1/status expecting uid=0
+	# TestNamespaceValueStr: reads host_ns PID namespace value, expecting to be root
+	# TestSpecs: insufficient permissions while reading kernel symbols
+	# TestRenderPolicyTests: writes to /proc/sys/kernel/kptr_restrict
+	# TestFindBTFFuncParamFromHook: fails in CI (no BTF type for hook "ovl_create")
 	# shellcheck disable=2046
-	GOFLAGS="${GOFLAGS/-trimpath/}" go test $(go list ./... | grep -v \
+	GOFLAGS="${GOFLAGS/-trimpath/}" go test \
+		-skip 'Test(ProcessCgroup|GetPid1Status|NamespaceValueStr|Specs|RenderPolicyTests|FindBTFFuncParamFromHook)' \
+		$(go list ./... | grep -v \
 		-e '/bpf/tests$' \
-		-e '/pkg/alignchecker$' \
-		-e '/pkg/btf$' \
+		-e '/cmd/tetragon$' \
 		-e '/pkg/bugtool$' \
 		-e '/pkg/cgroups$' \
+		-e '/pkg/cgtracker/test$' \
 		-e '/pkg/pidfile$' \
-		-e '/pkg/reader/proc$' \
-		-e '/pkg/selectors$' \
+		-e '/pkg/policyconf/test$' \
 		-e '/pkg/sensors/exec$' \
 		-e '/pkg/sensors/exec/procevents$' \
+		-e '/pkg/sensors/test$' \
 		-e '/pkg/sensors/tracing$' \
 		-e '/pkg/tracepoint$' \
-		-e '/tests/e2e' \
+		-e '/tests/e2e/tests' \
+		-e '/contrib/verify$' \
 		)
 }
 
 package() {
-	install -Dm755 tetra -t "$pkgdir"/usr/bin/
+	install -Dm755 -t "$pkgdir"/usr/bin/ \
+		tetra tetragon
+
+	install -Dm644 bpf/objs/*.o -t "$pkgdir"/var/lib/tetragon/
+	install -Dm644 install/linux-tarball/usr/local/lib/tetragon/tetragon.conf.d/* -t "$pkgdir"/etc/tetragon/tetragon.conf.d/
+	# We don't use a custom location for bpf files
+	rm "$pkgdir"/etc/tetragon/tetragon.conf.d/bpf-lib
 
 	install -Dm644 tetra.bash \
 		"$pkgdir"/usr/share/bash-completion/completions/tetra
@@ -65,6 +97,21 @@ package() {
 		"$pkgdir"/usr/share/zsh/site-functions/_tetra
 }
 
+tetragon() {
+	pkgdesc="$pkgdesc (host agent)"
+	amove usr/bin/tetragon var/lib/tetragon etc/tetragon
+}
+
+openrc() {
+	pkgdesc="$pkgdesc (OpenRC init scripts)"
+	install_if="tetragon=$pkgver-r$pkgrel openrc"
+
+	install -Dm755 "$srcdir"/tetragon.initd "$subpkgdir"/etc/init.d/tetragon
+	install -Dm644 "$srcdir"/tetragon.confd "$subpkgdir"/etc/conf.d/tetragon
+}
+
 sha512sums="
-129dce49845936a5be5f7f610aaa3acec5e8329bf8cc26e7f6f4157a7e1047a047b231e799f9e8f695a45030258ef418828c54064e4f26fd1fd79c36bf6afc62  tetragon-client-1.1.2.tar.gz
+c02a393d3c482fb881736a41ce8a0bb42a244e431dae06f6c460f68fc3817a1c348b6ac822df9f2064822e98b8f7f7a3e167f0be6bda920e0985863fd3248ae3  tetragon-client-1.8.0.tar.gz
+dabf6b50966c0bd9f08e97c5156fd3c380509e552940540034e232efcc2ba4c1ccc8dcb1d68d8d544b98160315c74396ed1e3ebb23cf454790a771c7464d16ba  tetragon.confd
+c148007390909979234f5b280e47c5aee492bc5505e738348829d77d3c11657e1bd29405853a947d7c9278614a141aec6e7ebaa84405a0498dc3581be843f11d  tetragon.initd
 "
