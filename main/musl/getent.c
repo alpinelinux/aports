@@ -481,6 +481,70 @@ static int shells(int argc, char *argv[])
 	return rv;
 }
 
+static int initgroups_print(const char *username, gid_t **groups, int *ngroups)
+{
+	gid_t	*groups_new;
+	int	ngroups_new, j;
+
+	groups_new = *groups;
+	ngroups_new = *ngroups;
+
+	while (getgrouplist(username, -1, *groups, &ngroups_new) == -1) {
+		if (ngroups_new <= *ngroups)
+			return RV_USAGE;
+
+		/* More memory needed to fit all group entries; increase buffer. */
+		groups_new = realloc(*groups, ngroups_new * sizeof(*groups_new));
+		if (groups_new == NULL) {
+			warn("Could not allocate group list");
+			return RV_NOENUM;
+		}
+
+		*groups = groups_new;
+		*ngroups = ngroups_new;
+	}
+
+	(void)printf("%-21s", username);
+
+	for (j = 0; j < ngroups_new; j++) {
+		if (groups_new[j] != (gid_t)-1)
+			(void)printf(" %u", groups_new[j]);
+	}
+	(void)printf("\n");
+
+	return RV_OK;
+}
+
+static int initgroups_(int argc, char *argv[])
+{
+	gid_t	*groups;
+	int	ngroups, rv, i;
+
+	if (argc == 2) {
+		warnx("Enumeration not supported on initgroups");
+		return RV_NOENUM;
+	}
+
+	rv = RV_OK;
+	ngroups = 10;
+
+	groups = malloc(ngroups * sizeof(*groups));
+	if (groups == NULL) {
+		warn("Could not allocate group list");
+		return RV_NOENUM;
+	}
+
+	for (i = 2; i < argc; i++) {
+		rv = initgroups_print(argv[i], &groups, &ngroups);
+		if (rv != RV_OK)
+			break;
+	}
+
+	free(groups);
+
+	return rv;
+}
+
 static struct getentdb {
 	const char	*name;
 	int		(*callback)(int, char *[]);
@@ -491,6 +555,7 @@ static struct getentdb {
 	{	"ahosts",	ahosts,		},
 	{	"ahostsv4",	ahostsv4,	},
 	{	"ahostsv6",	ahostsv6,	},
+	{	"initgroups",	initgroups_,	},
 	{	"networks",	networks,	},
 	{	"passwd",	passwd,		},
 	{	"protocols",	protocols,	},
