@@ -1,0 +1,245 @@
+maintainer="Hugo Osvaldo Barrera <hugo@whynothugo.nl>"
+pkgname=llvm-mingw
+# NOTE: Upgrade together with the whole LLVM suite.
+pkgver=23.1.7
+pkgrel=0
+pkgdesc="Clang/LLD based MinGW-w64 toolchain targeting aarch64 (Windows on ARM)"
+url="https://github.com/mstorsjo/llvm-mingw"
+# Unused on other architectures.
+# Will cross-build for aarch64 if enabled on others.
+arch="aarch64"
+license="ISC AND ZPL-2.1 AND MIT AND Apache-2.0 WITH LLVM-exception"
+# These provide the clang/lld/llvm that the wrappers invoke.
+depends="
+	clang23-extra-tools
+	clang23
+	lld23
+	llvm23
+	"
+makedepends="
+	autoconf
+	automake
+	cmake
+	libtool
+	python3
+	samurai
+	"
+options="!check"
+
+_mingwver=14.0.0
+_majorver=${pkgver%%.*}
+_arch=aarch64
+_triple=aarch64-w64-mingw32
+_gnutarget=aarch64-w64-windows-gnu
+# Staging prefix used while building; installed to $pkgdir/usr/lib/llvm-mingw.
+_staging="$srcdir/toolchain"
+
+source="
+	mingw-w64-v$_mingwver.tar.bz2::https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/mingw-w64-v$_mingwver.tar.bz2
+	llvm-project-$pkgver.src.tar.xz::https://github.com/llvm/llvm-project/releases/download/llvmorg-$pkgver/llvm-project-$pkgver.src.tar.xz
+	clang-target-wrapper.sh
+	ld-wrapper.sh
+	objdump-wrapper.sh
+	mingw32-common.cfg
+	aarch64-w64-windows-gnu.cfg
+	"
+builddir="$srcdir"
+
+_install_wrappers() {
+	local bin="$_staging/bin"
+	mkdir -p "$bin"
+
+	# clang needs the resource headers (float.h, stddef.h, ...) from the host clang
+	mkdir -p "$_staging/lib/clang/$_majorver"
+	ln -snf /usr/lib/llvm$_majorver/lib/clang/$_majorver/include \
+		"$_staging/lib/clang/$_majorver/include"
+
+	printf '#!/bin/sh\nsr=$(dirname "$(dirname "$(readlink -f "$0")")")\nexec /usr/lib/llvm%s/bin/clang -resource-dir="$sr/lib/clang/%s" --sysroot="$sr" --config-system-dir="$sr/bin" "$@"\n' \
+		"$_majorver" "$_majorver" > "$bin/clang"
+	chmod 755 "$bin/clang"
+	ln -sf clang "$bin/clang++"
+	ln -sf clang "$bin/clang-cpp"
+
+	# Symlink the host LLVM tools into the prefix.
+	local tool
+	for tool in addr2line ar cvtres dlltool nm objcopy ranlib rc readelf size strings strip windres; do
+		ln -sf /usr/lib/llvm$_majorver/bin/llvm-$tool "$bin/llvm-$tool"
+	done
+	ln -sf /usr/bin/ld.lld "$bin/ld.lld"
+	ln -sf /usr/lib/llvm$_majorver/bin/clang-scan-deps "$bin/clang-scan-deps"
+
+	# Wrappers and clang configuration files.
+	install -m755 "$srcdir/clang-target-wrapper.sh" "$bin/clang-target-wrapper.sh"
+	install -m755 "$srcdir/ld-wrapper.sh" "$bin/ld-wrapper.sh"
+	install -m755 "$srcdir/objdump-wrapper.sh" "$bin/objdump-wrapper.sh"
+	install -m644 "$srcdir/mingw32-common.cfg" "$bin/mingw32-common.cfg"
+	install -m644 "$srcdir/aarch64-w64-windows-gnu.cfg" "$bin/aarch64-w64-windows-gnu.cfg"
+
+	# Target-prefixed compiler drivers.
+	local exe
+	for exe in clang clang++ gcc g++ c++ as; do
+		ln -sf clang-target-wrapper.sh "$bin/$_triple-$exe"
+	done
+	for exe in addr2line ar ranlib nm objcopy readelf size strings strip; do
+		ln -sf llvm-$exe "$bin/$_triple-$exe"
+	done
+	ln -sf llvm-windres "$bin/$_triple-windres"
+	ln -sf llvm-dlltool "$bin/$_triple-dlltool"
+	ln -sf ld-wrapper.sh "$bin/$_triple-ld"
+	ln -sf objdump-wrapper.sh "$bin/$_triple-objdump"
+}
+
+build() {
+	export PATH="$_staging/bin:$PATH"
+	# Not applicable for cross-target.
+	unset CC CXX CFLAGS CXXFLAGS LDFLAGS
+
+	# Each stage needs the output from `make install`ing the previous one.
+
+	_install_wrappers
+
+	local mingw="$srcdir/mingw-w64-v$_mingwver"
+	local llvm="$srcdir/llvm-project-$pkgver.src"
+
+	# mingw-w64 headers.
+	msg "Building mingw-w64 headers"
+	mkdir -p "$srcdir/mingw-headers-build"
+	cd "$srcdir/mingw-headers-build"
+	"$mingw/mingw-w64-headers/configure" \
+		--prefix="$_staging/$_triple" \
+		--enable-idl \
+		--with-default-win32-winnt=0x601 \
+		--with-default-msvcrt=ucrt
+	make
+	make install
+
+	# mingw-w64 CRT.
+	msg "Building mingw-w64 CRT"
+	mkdir -p "$srcdir/mingw-crt-build"
+	cd "$srcdir/mingw-crt-build"
+	"$mingw/mingw-w64-crt/configure" \
+		--host="$_triple" \
+		--prefix="$_staging/$_triple" \
+		--disable-lib32 \
+		--disable-lib64 \
+		--enable-libarm64 \
+		--with-default-msvcrt=ucrt \
+		--enable-silent-rules \
+		CFLAGS="-O2" \
+		CXXFLAGS="-O2" \
+		LDFLAGS=""
+	make
+	make install
+
+	# Empty dummy archives to satisfy the compiler driver when it adds
+	# "-lssp -lssp_nonshared" while linking.
+	llvm-ar rcs "$_staging/$_triple/lib/libssp.a"
+	llvm-ar rcs "$_staging/$_triple/lib/libssp_nonshared.a"
+
+	# compiler-rt builtins.
+	msg "Building compiler-rt builtins"
+	mkdir -p "$srcdir/compiler-rt-build"
+	cd "$srcdir/compiler-rt-build"
+	cmake -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX="$_staging/lib/clang/$_majorver" \
+		-DCMAKE_C_COMPILER="$_staging/bin/$_triple-clang" \
+		-DCMAKE_CXX_COMPILER="$_staging/bin/$_triple-clang++" \
+		-DCMAKE_SYSTEM_NAME=Windows \
+		-DCMAKE_AR="$_staging/bin/llvm-ar" \
+		-DCMAKE_RANLIB="$_staging/bin/llvm-ranlib" \
+		-DCMAKE_C_COMPILER_WORKS=1 \
+		-DCMAKE_CXX_COMPILER_WORKS=1 \
+		-DCMAKE_C_COMPILER_TARGET="$_gnutarget" \
+		-DCOMPILER_RT_DEFAULT_TARGET_ONLY=TRUE \
+		-DCOMPILER_RT_USE_BUILTINS_LIBRARY=TRUE \
+		-DCOMPILER_RT_BUILD_BUILTINS=TRUE \
+		-DCOMPILER_RT_EXCLUDE_ATOMIC_BUILTIN=FALSE \
+		-DLLVM_CONFIG_PATH="" \
+		-DCMAKE_FIND_ROOT_PATH="$_staging/$_triple" \
+		-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+		-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+		-DSANITIZER_CXX_ABI=libc++ \
+		"$llvm/compiler-rt/lib/builtins"
+	ninja
+	ninja install
+
+	# libc++, libc++abi and libunwind.
+	msg "Building libc++ runtimes"
+	mkdir -p "$srcdir/libcxx-build"
+	cd "$srcdir/libcxx-build"
+	cmake -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX="$_staging/$_triple" \
+		-DCMAKE_C_COMPILER="$_staging/bin/$_triple-clang" \
+		-DCMAKE_CXX_COMPILER="$_staging/bin/$_triple-clang++" \
+		-DCMAKE_CXX_COMPILER_TARGET="$_gnutarget" \
+		-DCMAKE_SYSTEM_NAME=Windows \
+		-DCMAKE_C_COMPILER_WORKS=TRUE \
+		-DCMAKE_CXX_COMPILER_WORKS=TRUE \
+		-DCMAKE_AR="$_staging/bin/llvm-ar" \
+		-DCMAKE_RANLIB="$_staging/bin/llvm-ranlib" \
+		-DLLVM_ENABLE_RUNTIMES="libunwind;libcxxabi;libcxx" \
+		-DLIBUNWIND_USE_COMPILER_RT=TRUE \
+		-DLIBUNWIND_ENABLE_SHARED=ON \
+		-DLIBUNWIND_ENABLE_STATIC=ON \
+		-DLIBCXX_USE_COMPILER_RT=ON \
+		-DLIBCXX_ENABLE_SHARED=ON \
+		-DLIBCXX_ENABLE_STATIC=ON \
+		-DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=TRUE \
+		-DLIBCXX_CXX_ABI=libcxxabi \
+		-DLIBCXX_LIBDIR_SUFFIX="" \
+		-DLIBCXX_INCLUDE_TESTS=FALSE \
+		-DLIBCXX_INSTALL_MODULES=ON \
+		-DLIBCXX_INSTALL_MODULES_DIR="$_staging/share/libc++/v1" \
+		-DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=FALSE \
+		-DLIBCXXABI_USE_COMPILER_RT=ON \
+		-DLIBCXXABI_USE_LLVM_UNWINDER=ON \
+		-DLIBCXXABI_ENABLE_SHARED=OFF \
+		-DLIBCXXABI_LIBDIR_SUFFIX="" \
+		"$llvm/runtimes"
+	ninja
+	ninja install
+
+	# mingw-w64 runtime libraries
+	# winpthreads provides sched.h, which FEX includes even for Windows targets
+	msg "Building mingw-w64 runtime libraries"
+	local lib
+	for lib in winpthreads winstorecompat; do
+		mkdir -p "$srcdir/mingw-$lib-build"
+		cd "$srcdir/mingw-$lib-build"
+		"$mingw/mingw-w64-libraries/$lib/configure" \
+			--host="$_triple" \
+			--prefix="$_staging/$_triple" \
+			--libdir="$_staging/$_triple/lib" \
+			--enable-silent-rules \
+			CFLAGS="-O2" \
+			CXXFLAGS="-O2" \
+			LDFLAGS=""
+		make
+		make install
+	done
+}
+
+package() {
+	install -d "$pkgdir/usr/lib/llvm-mingw" "$pkgdir/usr/bin"
+	cp -a "$_staging"/. "$pkgdir/usr/lib/llvm-mingw/"
+
+	# Expose the target-prefixed tools on PATH.
+	local exe
+	for exe in addr2line ar as c++ clang clang++ dlltool g++ gcc ld nm \
+		objcopy objdump ranlib readelf size strings strip windres; do
+		ln -sf /usr/lib/llvm-mingw/bin/$_triple-$exe \
+			"$pkgdir/usr/bin/$_triple-$exe"
+	done
+}
+
+sha512sums="
+17378a0e2abbbb688468a78cb0ba261f9001a1bc6e7d0270c24c4b8b13e5c6513e8fb8e617d08102fbc772c288ad81ec3a43ca756ed28f17cc5543f717a8bb6d  mingw-w64-v14.0.0.tar.bz2
+5a77bcf1e976c572b9642fe9bbdf723dcef914bdc567947e9ee8e8f2d589bc3e207554e32ee5a5a5b11f20e1dd506428126c2fd6b0832457aea4b7d1ba61687a  llvm-project-23.1.7.src.tar.xz
+7ba2ef25daee184717bbdf03fc1fda16ecfe4c2ffc0fd227dc7f0b2d31e347e03fa97d1f17cd3910cf81f16588974da45b3775805eac6c4ceec2a74ce3fe6100  clang-target-wrapper.sh
+f4bdc038e6a8997fadacba72c30ba7ff51bc968d20ba265afb230426e314d50d0bfb6d6dc634ceb6ea2094831dcc2531354e2a31ef11e54abeb89c527cb6d8cb  ld-wrapper.sh
+e8d0c0f628db900e088ae25812e6e5d0e18118f400ae388eeaac4c464cb5e9114a602e0d501213bc5a082bdf8afa21e9c95d8984a038a303e90d4c3bad84c116  objdump-wrapper.sh
+e51aafa43920b6ee7cd056b9df1b135b266a64e1752cdc0e119593b2aef1bd11d248f69edcf4ca80f1fd6aa5f391781c9160b51b94b906843cff0273deb7fb4f  mingw32-common.cfg
+5baa2e399d2224d76fd7e3b61b414216d299841523bfc850c7b2cb4724f9b259dcc9c21ab3f419c0d056497269cac1360fdec12dc835e7bc1ac7e4e1e4fba3e7  aarch64-w64-windows-gnu.cfg
+"
