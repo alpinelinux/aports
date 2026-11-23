@@ -1,0 +1,85 @@
+From: Jakub Jirutka <jakub@jirutka.cz>
+Date: Wed, 25 Nov 2026 09:51:11 +0100
+Subject: [PATCH] fix(ext/node): don't count DATA frame twice with nghttp2 >= 1.71
+
+on_begin_frame_callback() resets a stream with FLOW_CONTROL_ERROR when
+the receive window of the stream plus the length of the incoming DATA
+frame would exceed its local window; this replicates the stream-level
+error of the older nghttp2 that Node.js bundles.
+
+Since nghttp2 1.71.0, the payload length of a DATA frame is added to the
+receive windows when the frame header is processed, which is before the
+on_begin_frame callback is called. The length of the frame is then
+counted twice, so a well-behaved peer is reset as soon as more than
+about 3/4 of the window (3 frames of 16 KiB with the default window of
+64 KiB) is received while the stream is paused. This breaks
+unit_node::http2_test ("stream writes apply backpressure"), and any
+HTTP/2 stream with a reader that is paused for a while.
+
+Don't add the length of the frame when running with nghttp2 >= 1.71.0.
+A real violation of the stream window is detected by nghttp2 itself
+there (before the callback is called), which terminates the whole
+session with GOAWAY(FLOW_CONTROL_ERROR); it can't be turned into
+RST_STREAM from this callback anymore.
+
+diff --git a/ext/node/ops/http2/session.rs b/ext/node/ops/http2/session.rs
+index f1fba16..d881f7c 100644
+--- a/ext/node/ops/http2/session.rs
++++ b/ext/node/ops/http2/session.rs
+@@ -13,6 +13,7 @@ use std::collections::HashMap;
+ use std::collections::VecDeque;
+ use std::ffi::c_void;
+ use std::rc::Rc;
++use std::sync::LazyLock;
+ 
+ use deno_core::OpState;
+ use deno_core::ToV8;
+@@ -1834,6 +1835,22 @@ unsafe extern "C" fn on_frame_send_callback(
+   0
+ }
+ 
++/// Whether the nghttp2 library we run with (not the one we were built with)
++/// adds the payload length of a DATA frame to the stream and connection
++/// receive windows when it processes the frame header, i.e. before it calls
++/// `on_begin_frame_callback`. That is the case since nghttp2 1.71.0; older
++/// versions update the windows incrementally while receiving the payload.
++static NGHTTP2_COUNTS_DATA_AT_FRAME_HEADER: LazyLock<bool> =
++  LazyLock::new(|| {
++    // NGHTTP2_VERSION_NUM of 1.71.0.
++    const NGHTTP2_1_71_0: i32 = 0x014700;
++
++    // SAFETY: nghttp2_version returns a pointer to a static struct (or NULL).
++    let info = unsafe { ffi::nghttp2_version(0) };
++    // SAFETY: info is checked for NULL and points to a static struct.
++    !info.is_null() && unsafe { (*info).version_num } >= NGHTTP2_1_71_0
++  });
++
+ /// Detect stream-level flow-control violations on inbound DATA frames before
+ /// nghttp2 processes the payload. Upstream nghttp2 (>= 1.65) reacts to a
+ /// stream-level overflow by tearing down the *whole session* with GOAWAY
+@@ -1853,6 +1870,12 @@ unsafe extern "C" fn on_frame_send_callback(
+ ///   3. submit `RST_STREAM(NGHTTP2_FLOW_CONTROL_ERROR)` for the offending
+ ///      stream, so when nghttp2 closes it the registered close callback emits
+ ///      `ERR_HTTP2_STREAM_ERROR("Stream closed with error code NGHTTP2_FLOW_CONTROL_ERROR")`.
++///
++/// nghttp2 >= 1.71.0 has already added the payload length of the DATA frame
++/// to the receive window when it calls this callback (and it has already
++/// terminated the session if that exceeded the window), so the length of the
++/// frame must not be added again, see
++/// `NGHTTP2_COUNTS_DATA_AT_FRAME_HEADER`.
+ unsafe extern "C" fn on_begin_frame_callback(
+   ng_session: *mut ffi::nghttp2_session,
+   hd: *const ffi::nghttp2_frame_hd,
+@@ -1884,7 +1907,11 @@ unsafe extern "C" fn on_begin_frame_callback(
+   if eff_recv < 0 {
+     return 0;
+   }
+-  let projected = (eff_recv as i64) + (hd.length as i64);
++  let projected = if *NGHTTP2_COUNTS_DATA_AT_FRAME_HEADER {
++    eff_recv as i64
++  } else {
++    (eff_recv as i64) + (hd.length as i64)
++  };
+   if projected <= eff_local_window as i64 {
+     return 0;
+   }

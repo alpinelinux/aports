@@ -1,8 +1,8 @@
 # Contributor: Jakub Jirutka <jakub@jirutka.cz>
 # Maintainer: Jakub Jirutka <jakub@jirutka.cz>
 pkgname=deno
-pkgver=2.7.4
-pkgrel=6
+pkgver=2.9.8
+pkgrel=0
 pkgdesc="A modern runtime for JavaScript and TypeScript"
 url="https://deno.land/"
 # armhf,armv7,x86: deno currently doesn't support 32-bit arches
@@ -10,7 +10,7 @@ url="https://deno.land/"
 arch="aarch64 x86_64"
 license="MIT"
 depends="ca-certificates"
-_llvmver=22
+_llvmver=23
 makedepends="
 	cargo
 	cargo-auditable
@@ -20,17 +20,20 @@ makedepends="
 	curl
 	glib-dev
 	gn
+	highway-dev
 	icu-dev
 	jq
 	lcms2-dev
 	libffi-dev
-	lld
+	lld$_llvmver
 	llvm$_llvmver-dev
+	nghttp2-dev
 	protoc
 	python3
 	samurai
 	simdutf-dev
 	sqlite-dev
+	xz-dev
 	zlib-dev
 	zlib-ng-dev
 	zstd-dev
@@ -48,20 +51,26 @@ subpackages="
 	$pkgname-zsh-completion
 	"
 # This must match "v8" version in Cargo.lock.
-_rusty_v8_ver=146.1.0
+_rusty_v8_ver=150.4.0
 # This must match "stacker" version in Cargo.lock.
 _stacker_ver=0.1.15
+# This must match "libnghttp2" version in Cargo.lock.
+_libnghttp2_ver=1.68.0
 # Note: We use the crate instead of GitHub tarball due to lacks of submodules
 # in the tarball.
 source="$pkgname-$pkgver.tar.gz::https://github.com/denoland/deno/releases/download/v$pkgver/deno_src.tar.gz
 	$pkgname-rusty_v8-$_rusty_v8_ver.tar.gz::https://static.crates.io/crates/v8/v8-$_rusty_v8_ver.crate
 	$pkgname-stacker-$_stacker_ver.tar.gz::https://github.com/rust-lang/stacker/archive/stacker-$_stacker_ver.tar.gz
+	$pkgname-libnghttp2-$_libnghttp2_ver.tar.gz::https://static.crates.io/crates/libnghttp2/libnghttp2-$_libnghttp2_ver.crate
 	$pkgname-generate_shim_headers.py::https://raw.githubusercontent.com/chromium/chromium/117.0.5881.2/tools/generate_shim_headers/generate_shim_headers.py
 	stacker-detect-stack-overflow.patch
 	stacker-disable-guess_os_stack_limit.patch
+	libnghttp2-system.patch
+	libnghttp2-system-strict.patch
 	v8-build.patch
 	v8-compiler.patch
 	v8-no-execinfo.patch
+	v8-unbundle-toolchain-ar.patch
 	v8-use-system-icu.patch
 	disable-core-defaults.patch
 	use-system-libs.patch
@@ -73,24 +82,42 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/denoland/deno/releases/downl
 	tests-ignore-broken.patch
 	unbundle-ca-certs.patch
 	musl-malloc_trim.patch
+	musl-init-array-args.patch
+	http2-nghttp2-1.71-flow-control.patch
 	cargo.lock.patch
 	"
 builddir="$srcdir/deno"
 options="!check"  # FIXME: all tests pass on CI, but some fails on builders
 
+# secfixes:
+#   2.9.8-r0:
+#     - CVE-2026-44726
+#     - CVE-2026-49401
+#     - CVE-2026-49402
+#     - CVE-2026-49406
+#     - CVE-2026-49411
+#     - CVE-2026-49440
+#     - CVE-2026-49859
+#     - CVE-2026-49860
+#     - CVE-2026-49983
+#     - CVE-2026-55517
+
 # TODO:
 # - build variant without dev tools
+# - enable Temporal (the global Temporal object is undefined now): it needs
+#   v8_enable_temporal_support=true, enable_rust=true and a Rust toolchain
+#   for V8's temporal_capi in the v8 build, which rusty_v8 downloads from
+#   Google's storage (we patch that out in v8-build.patch).
 #
 # NOTES:
 # - deno segfaults when built with is_official_build=true and upstream doesn't
 #   enable this flag either.
 # - deno_runtime (build script) fails when built with use_thin_lto=true.
-# - We can link against system libsecp256k1, but author of rust-secp256k1
-#   strongly discourages against it (https://github.com/rust-bitcoin/rust-secp256k1/issues/629).
-#   Also, it reduces the binary size only by 0.1 MiB.
 
 # Don't use prebuilt libv8.a, build it from source (for rusty_v8).
 export V8_FROM_SOURCE=1
+
+export PKG_CONFIG_ALL_DYNAMIC=1
 
 # Include llvm in PATH (for psm, ring crates).
 export PATH="/usr/lib/llvm$_llvmver/bin:$PATH"
@@ -98,6 +125,9 @@ export PATH="/usr/lib/llvm$_llvmver/bin:$PATH"
 # Use system gn and ninja (for v8).
 export GN=/usr/bin/gn
 export NINJA=/usr/bin/ninja
+
+# Link with system nghttp2 (for libnghttp2 crate).
+export LIBNGHTTP2_SYS_USE_PKG_CONFIG=1
 
 # Build with clang (for v8).
 export AR=llvm-ar
@@ -122,21 +152,24 @@ export SAMUFLAGS="$SAMUFLAGS -v"
 
 # Flags for building v8; inspired by community/chromium and
 # https://github.com/12101111/overlay.
+# Not indented, because gn doesn't accept tabs in the args.
 export GN_ARGS="
-	chrome_pgo_phase=0
-	custom_toolchain=\"//build/toolchain/linux/unbundle:default\"
-	host_toolchain=\"//build/toolchain/linux/unbundle:default\"
-	v8_snapshot_toolchain=\"//build/toolchain/linux/unbundle:default\"
-	clang_base_path=\"/usr/lib/llvm$_llvmver\"
-	clang_version=\"$_llvmver\"
-	fatal_linker_warnings=false
-	is_debug=false
-	symbol_level=0
-	use_custom_libcxx=false
-	use_sysroot=false
-	use_system_libffi=true
-	v8_enable_temporal_support=false
-	"
+chrome_pgo_phase=0
+custom_toolchain=\"//build/toolchain/linux/unbundle:default\"
+enable_rust=false
+enable_rust_cxx=false
+host_toolchain=\"//build/toolchain/linux/unbundle:default\"
+v8_snapshot_toolchain=\"//build/toolchain/linux/unbundle:default\"
+clang_base_path=\"/usr/lib/llvm$_llvmver\"
+clang_version=\"$_llvmver\"
+fatal_linker_warnings=false
+is_debug=false
+symbol_level=0
+use_custom_libcxx=false
+use_sysroot=false
+use_system_libffi=true
+v8_enable_temporal_support=false
+"
 
 export EXTRA_GN_ARGS="use_custom_libcxx=false"
 
@@ -154,11 +187,15 @@ unset CARGO_PROFILE_RELEASE_OPT_LEVEL
 # Switching to panic=abort is too risky for Deno.
 unset CARGO_PROFILE_RELEASE_PANIC
 
+# The "v8" feature of deno enables the JS engine, but also the "upgrade"
+# feature (we want to keep it disabled), so we enable the engine directly.
 _cargo_opts="--frozen --no-default-features"
+_cargo_features="deno_core/v8,v8/v8"
 
 prepare() {
 	mkdir -p vendor
 	mv ../stacker-stacker-$_stacker_ver vendor/stacker
+	mv ../libnghttp2-$_libnghttp2_ver vendor/libnghttp2
 	mv ../v8-$_rusty_v8_ver vendor/v8
 	install -Dm755 "$srcdir"/$pkgname-generate_shim_headers.py \
 		vendor/v8/tools/generate_shim_headers/generate_shim_headers.py
@@ -169,7 +206,16 @@ prepare() {
 
 	local use_system="icu simdutf"
 	python3 build/linux/unbundle/replace_gn_files.py --system-libraries $use_system
-	local lib; for lib in $use_system; do
+
+	# replace_gn_files.py can't be used for highway, because its BUILD.gn is in
+	# v8/third_party/highway/ here (it's found via secondary_source in .gn).
+	# The BUILD.gn in third_party/highway/ takes precedence over it.
+	#
+	# NOTE: v8 uses only header-only code of highway, so deno doesn't link with
+	#  libhwy.so; if it ever imports symbols from it, link it in v8-build.patch.
+	cp build/linux/unbundle/highway.gn third_party/highway/BUILD.gn
+
+	local lib; for lib in $use_system highway; do
 		sed -i '/"\/\/base"/d' third_party/$lib/BUILD.gn
 		find . -type f -path "*third_party/$lib/*" \
 			\! -regex '.*\.\(gn\|gni\|isolate\|py\)' \
@@ -181,11 +227,12 @@ prepare() {
 
 	cd "$builddir"
 
-	# Build with patched stacker and v8 (see *.patch files).
+	# Build with patched stacker, libnghttp2 and v8 (see *.patch files).
 	cat >> Cargo.toml <<-EOF
 
 		[patch.crates-io]
 		stacker = { path = "vendor/stacker" }
+		libnghttp2 = { path = "vendor/libnghttp2" }
 		v8 = { path = "vendor/v8" }
 	EOF
 
@@ -205,6 +252,9 @@ prepare() {
 	local stacker_ver="$(_crate_ver 'stacker')"
 	[ "$stacker_ver" = "$_stacker_ver" ] || die "Update _stacker_ver to $stacker_ver"
 
+	local libnghttp2_ver="$(_crate_ver 'libnghttp2')"
+	[ "$libnghttp2_ver" = "$_libnghttp2_ver" ] || die "Update _libnghttp2_ver to $libnghttp2_ver"
+
 	local rusty_v8_ver="$(_crate_ver 'v8')"
 	[ "$rusty_v8_ver" = "$_rusty_v8_ver" ] || die "Update _rusty_v8_ver to $rusty_v8_ver"
 
@@ -222,7 +272,9 @@ build() {
 	export RUST_MIN_STACK="4194304"
 
 	# NOTE: denort is broken (Could not find standalone binary section).
-	cargo auditable build $_cargo_opts --workspace --exclude denort --release -vv
+	# Build only the deno binary; the workspace contains also denort_desktop
+	# and other crates we don't need.
+	cargo auditable build $_cargo_opts --features "$_cargo_features" -p deno --release -vv
 
 	mkdir -p comp
 	local shell; for shell in bash fish zsh; do
@@ -261,25 +313,31 @@ _crate_ver() {
 }
 
 sha512sums="
-c71e90f05df2cc755832a44e079e0ea13b557c7dfa34d5330c1a445773301a94810042b7c934ac79251720bedc49188b47cc5832cd62f5894c166b133b20e387  deno-2.7.4.tar.gz
-43f27207b1427da9a932c81a64dd7315b04f28fef502948e5e07e5519ba5117e54967dd636f58a210028ebd3ac90e2b19c79451fef3ebc5f1950fa296a104837  deno-rusty_v8-146.1.0.tar.gz
+db7c8296bd61b1112fb41964899f0f279f8261457144512e9f8a3560471d886ed0b5a49a25f93ec1a82a64bf76fc746421c66226ef61d8737ceffc6ca6015793  deno-2.9.8.tar.gz
+92a69341c47b604298b811e930cf8ddd785cdaead07860f00dda0c5f1ef805e169fdf3b32d91819cc59e4ecd01e53dbc1f1a78a8453f34f05994f7addad64d41  deno-rusty_v8-150.4.0.tar.gz
 88412e029262a0dffe295a648ba87ec50f782afceb19fbe1eda4239c54fbd56432106fcea5d58c93bfbb5b91317dc6642fc7a8e72136df0ef600c77d99e0970f  deno-stacker-0.1.15.tar.gz
+89b21e0eda5eb8312c7f82fe8c6cf4574f0cdc9294a77b2cadf510dfdfe7856abaadf70123cc5d24fd95b97e0d81fa7efc25c7ea4cd7faf14d279a480ee75ead  deno-libnghttp2-1.68.0.tar.gz
 ecea1432982e55c462f54aae135e1b7d0c964d9faa2f245cf114910e81ba6b3a06379c11ecd56f82cf3528f478cd394ad759cb246b3cdf70f6a40be744e17ecd  deno-generate_shim_headers.py
 08d09c979191d422d71a6db971bdf4472b322ef829b238519bc35db22f9b4639cca40342c7786777684a4ffa4af2c64febf9d9224b2d7d2d33f63671acfa6d5b  stacker-detect-stack-overflow.patch
 e56b1bfefcd47c21d1ed4aad531990ffdfbb79b560740ca2dbddeb0103028ae2b47709473642078acd67e0947fe91e423909452a2936ae057d8607b9249ab943  stacker-disable-guess_os_stack_limit.patch
-b52de9e72c34408d48f69e197738bc2ecc0341af10a585a5bd496ac8b86927374366b3a90121e6485e0c6adab0e79323fb60ed1296fb9eaf82487982379029d0  v8-build.patch
-57ff4caabb28066f9f77380992a029ce0480b5467c5171f2559c7e69cb5e545dec4ef6cb8b83c9c9c24dd5f71413f33c3684ce3e9d54479365f248bd8c791d67  v8-compiler.patch
+4ce502b6b183d2010cd6370ae617b75038881d098b278b9beafd55efe8bc1d80a88baf77d7a6d3c9e572698c6b7030e9518f5df5d40526e419ab3bae79f0d643  libnghttp2-system.patch
+d9fe137e6b6f56e233666ed85b6b5aba8ebdd3a6c5088a030ed86166c269b7f10cac8fe740c5ba32f1e71d788b26b9c5973767770776cb18f1851e954d6ea668  libnghttp2-system-strict.patch
+a955e865ff20d79588c4bde424891113766b5880e23e07e6d01ddca508670daa42c6ecffeb51f3e0dffe654a4d56b0721fd50b3444734de544b7ed182f3103e5  v8-build.patch
+d5cb8db1440cc32cae35dc88f4c4593d4109fb9d886b17d9cc309c824743aea9c2b06db6b88847565db99bc221d1a1883f79bf424b8ed35a11e07ecf32c83e7c  v8-compiler.patch
 c7a406d80a8f63ce2a65de043380f00d7370ceec1bae45d819f741eeb550b8e340224334916f10dd85cc46f6204c7bab0f7d5e0045234e7d790ee63472328454  v8-no-execinfo.patch
+c9ebd323b8404dfbcced4118628617081932d14a1e186b7e521a55029cfb91d3fb020e6b688167f7be0cebcd581e81a0b8322d2dd09dde1911f420f05d096565  v8-unbundle-toolchain-ar.patch
 93efcf87c4d9ed3dd430d220841a6275794c1bed629da3cbf0d9b7e64e29e8de774392505d3e8220e2666bbac584b1cd0b04910d92807d7d06dd12f9eb980890  v8-use-system-icu.patch
-74bd7d9313b30f5454f9a4726bb74b62891289b7b12b0e98c4c65139a9e2500a74a55e3e3333979f871cc01986335790c2f37910b812dc61647f13dc1bbb35c0  disable-core-defaults.patch
-424f361a78b500786a83c08c38ae841f441543c91c07e9318156356269e97b6373972e39b0a4fb710d512bc4fd1ddeaecc127af8073de3eb8c493fdb95cca378  use-system-libs.patch
+a30e3c7fa8480f4a10ea4f2f288d0602ea6864ac5788257e7d8b59d6f55ee95c9b36cdd6c1eaeaf32aae774e95462e92bd8d18feb9bded8312d01a905e381163  disable-core-defaults.patch
+1bccf780b5addd890490d94db049a55093e3f32a30d845e0f09f3841cd609ebded499154e26ab8ae3bed30d762e3962110962834d2523c2d7d16b78b8aca278d  use-system-libs.patch
 9e255dc6696917cf5bceaf081aff43e0ce0a56b64910a60bec60f1bf82a7abe72fc88c7ff4629bfa4a2dd1ef6e5428cb1da9d92a2acded7b1a05a06a4793fe6c  ignore-tests-broken-on-ci.patch
-b468f9c4fea68027967e782fc1bca35bf5b915c277ed7c93d0d65ac307c2cdbefedd776147a17db2923a8aa5f7b9c573062be89c40b945515c194d756ee01ace  tests-musl-compat.patch
+05f0d125786d7f48573e31525c757475635ebd1f414172c207eb1ba79d8e44192ca1534db6834e92740defc0da7b314d6b836d44296727ac8c80db773406b72d  tests-musl-compat.patch
 46f8c23998abb0a38e6982646bf548bce6d4c86f7e5d7ecfec0d4552a50c0e20b017e195bcc1115efadb0bc874dd394a0553537ebab62c686d4e00bfd02ce240  tests-disable-upgrade.patch
 32b0218879ac55dff3997e7a4e08257af51472afb4f8726507a6bedcd98845988739e095089db83119a6e398dd2b5889255139d257ad6063237898816a5253a6  tests-fix-sh-path.patch
-1c73e5b4b4bbba8f0cdd8c8be5c285f5a2c97311f25847e78c0140ade0da5a3ccdc914772bf667421666d3809453a048d45ffa9881a9785b416d01a5c57afbc0  tests-ignore-flaky.patch
-01ae7931f60b91d602d128ade6304abb94aa8f249d64fc7a4b3d3acf3df604c3cf947a7ec9ee18a312f2abf04e9388dc08f022c0847314e62636af86106121f2  tests-ignore-broken.patch
-31dc799075a951113b2e1ec80d0ba917c10edc8571f4013de9dc442f2670d17f4594aa9b98a5df72a410bdb7949581ee9fd51c9389f9a8d2259e526dde1b5050  unbundle-ca-certs.patch
-1c7bef071ebdf129ff126130fa6d44da0331a12fd6704ab0228baa6846acff8c9aeda6fd5f685d672ebbdd694d570d382dc4788c9037bc9f95927f6382038e4a  musl-malloc_trim.patch
-b0195db513f7a6792092768bc4574716a3d1e607bcff63dfe9d7bd9c431c5670c42b11f5e3d0a7a16a97e10406a3f5393fdb7fd8eca70c3264f6153c763c1dcb  cargo.lock.patch
+ebc57be0ee0d61dfc150e704c04e8a84627e113eec54661a89de5b974c7e85c8cc8ad50703313ba5fe9a066c63380f798a067536883ef90d3eae02bbc6c58a83  tests-ignore-flaky.patch
+4cfed6f67fe55523a028b5ba6085322b4bb840812160c6e49e2a284213131518c5c7eda599148c27976f2bb6461b6e06812c4c7a75e318ec3153a4924cdc6d84  tests-ignore-broken.patch
+33e09c9c5aa3a29888551fa8b35e8f573423ee3fc88003a8ec685eddcb7b68841e1258f8f5e3de19a9b0e3772d24727e9759f7c2fd1fd7b503720f707b42aa89  unbundle-ca-certs.patch
+7975c679078bbe16e5ce930be798475b7eb1efde9bd55b023f86d1dbdf45796cb6a8644b03a761242d6f3452153f4616a5109b0765395dc721363e5ffd725fc5  musl-malloc_trim.patch
+6ef0a4e16bbc2b568a1087fac923cca90f550dd07e9def5cfd322289e65fbdcb1c5f81fdf672cc8ee9ae02dcd61e95df1d0bbfc7898218fdf56a5964888fd039  musl-init-array-args.patch
+a831ec34e3671798559ff90130cfdf1c8209295fa63e213192c8fb89dc4f44e187c9bbe30f75169141394dceee806678349681ee9d916f1006560357dcaf8fa2  http2-nghttp2-1.71-flow-control.patch
+a2a0b5f7bba6dfb0f3ffb4a160d43d0100640034c2708579a3a0a7e70c146644a8938f3179da6cad988d231448d38db0a308c771558c8d3fc985a126d3e9fdb4  cargo.lock.patch
 "
