@@ -1,0 +1,119 @@
+Patch-Source: https://github.com/rnpgp/rnp/pull/2534
+Fixes: 276 - cli_tests-SignDefault (Failed)
+---
+From 88effa4957587d36b9637fd896788a693d8052a7 Mon Sep 17 00:00:00 2001
+From: Ronald Tse <ronald.tse@ribose.com>
+Date: Wed, 28 Oct 2026 19:37:50 +0800
+Subject: [PATCH] dsa: informative message for FIPS-restricted DSA keys with
+ Botan 3.14
+
+Since Botan 3.14 (randombit/botan#6039) DSA keys are restricted to the
+FIPS 186-4 (L, N) size pairs - (1024, 160), (2048, 224), (2048, 256)
+and (3072, 256) - so out-of-range keys, such as the legacy 4096-bit
+DSA, can no longer be loaded by the backend. Such keys are still
+imported and listed, but are reported as invalid and cannot be used
+for signature operations.
+
+Log an informative message with the key sizes and the reference to the
+Botan change when loading such key with a restricted Botan, and teach
+the cli_tests dsa4096 test to recognize this case by the observed
+behavior instead of the backend name, mirroring how the OpenSSL
+backend is already handled.
+
+No behavior change with the released Botan versions.
+---
+ src/lib/crypto/dsa.cpp | 26 ++++++++++++++++++++++++++
+ src/tests/cli_tests.py | 13 ++++++++-----
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/src/lib/crypto/dsa.cpp b/src/lib/crypto/dsa.cpp
+index 756b17526..29c2ea447 100644
+--- a/src/lib/crypto/dsa.cpp
++++ b/src/lib/crypto/dsa.cpp
+@@ -28,6 +28,7 @@
+ #include <string.h>
+ #include <vector>
+ #include <botan/ffi.h>
++#include <botan/version.h>
+ #include "botan_utils.hpp"
+ #include <rnp/rnp_def.h>
+ #include "dsa.h"
+@@ -36,6 +37,28 @@
+ namespace pgp {
+ namespace dsa {
+ 
++/* Since Botan 3.14 DSA keys are restricted to the FIPS 186-4 (L, N) size pairs,
++ * see https://github.com/randombit/botan/pull/6039 - so out-of-range keys, such
++ * as the legacy 4096-bit DSA, can no longer be loaded by the backend. */
++static void
++log_size_hint(const mpi &p, const mpi &q)
++{
++#if BOTAN_VERSION_CODE >= BOTAN_VERSION_CODE_FOR(3, 14, 0)
++    size_t pbits = p.bits();
++    size_t qbits = q.bits();
++    bool   fips =
++      ((pbits == 1024) && (qbits == 160)) || ((pbits == 2048) && ((qbits == 224) || (qbits == 256))) ||
++      ((pbits == 3072) && (qbits == 256));
++    if (!fips) {
++        RNP_LOG("DSA key with %zu-bit p and %zu-bit q cannot be used: since Botan 3.14 DSA "
++                "keys are restricted to the FIPS 186-4 size ranges (1024/160, 2048/224, "
++                "2048/256, 3072/256), see https://github.com/randombit/botan/pull/6039",
++                pbits,
++                qbits);
++    }
++#endif
++}
++
+ rnp_result_t
+ Key::validate(rnp::RNG &rng, bool secret) const noexcept
+ {
+@@ -51,6 +74,7 @@ Key::validate(rnp::RNG &rng, bool secret) const noexcept
+     }
+ 
+     rnp::botan::Pubkey pkey;
++    log_size_hint(p, q);
+     if (botan_pubkey_load_dsa(&pkey.get(), bp.get(), bq.get(), bg.get(), by.get()) ||
+         botan_pubkey_check_key(pkey.get(), rng.handle(), 0)) {
+         return RNP_ERROR_GENERIC;
+@@ -93,6 +117,7 @@ Key::sign(rnp::RNG &rng, Signature &sig, const rnp::secure_bytes &hash) const
+     }
+ 
+     rnp::botan::Privkey dsa_key;
++    log_size_hint(p, q);
+     if (botan_privkey_load_dsa(&dsa_key.get(), bp.get(), bq.get(), bg.get(), bx.get())) {
+         RNP_LOG("Can't load key");
+         return RNP_ERROR_SIGNING_FAILED;
+@@ -143,6 +168,7 @@ Key::verify(const Signature &sig, const rnp::secure_bytes &hash) const
+     }
+ 
+     rnp::botan::Pubkey dsa_key;
++    log_size_hint(p, q);
+     if (botan_pubkey_load_dsa(&dsa_key.get(), bp.get(), bq.get(), bg.get(), by.get())) {
+         RNP_LOG("Wrong key");
+         return RNP_ERROR_GENERIC;
+diff --git a/src/tests/cli_tests.py b/src/tests/cli_tests.py
+index f5a1fd786..293a57ea0 100755
+--- a/src/tests/cli_tests.py
++++ b/src/tests/cli_tests.py
+@@ -5430,13 +5430,16 @@ def test_dsa4096_key(self):
+         # Make sure we can import a public key
+         ret, out, err = run_proc(RNPK, ['--homedir', RNPDIR2, '--import', data_path('test_stream_key_load/dsa4096-eg4096.pub.asc')])
+         self.assertEqual(ret, 0)
+-        if RNP_BACKEND == 'botan':
+-            self.assertRegex(out, r'(?s)^.*pub.*4096/DSA.*7146fc248bf7c656.*SC.*sub.*4096/ElGamal.*0e6f2feced5d0e7f.*')
+-            self.assertRegex(err, r'(?s)^.*Import finished: 2 keys processed, 2 new public keys.*')
+-        else:
++        self.assertRegex(err, r'(?s)^.*Import finished: 2 keys processed, 2 new public keys.*')
++        # OpenSSL cannot use DSA for signature operations at all. Since Botan 3.14
++        # DSA keys are restricted to the FIPS 186-4 (L, N) size ranges, see
++        # https://github.com/randombit/botan/pull/6039 - so the out-of-range
++        # 4096-bit DSA key is imported, but is listed as invalid and cannot be
++        # used for the signature operations below.
++        if RNP_BACKEND != 'botan' or re.search(r'INVALID', out):
+             self.assertRegex(out, r'(?s)^.*pub.*4096/DSA.*7146fc248bf7c656.*INVALID.*sub.*4096/ElGamal.*0e6f2feced5d0e7f.*')
+-            self.assertRegex(err, r'(?s)^.*Import finished: 2 keys processed, 2 new public keys.*')
+             return
++        self.assertRegex(out, r'(?s)^.*pub.*4096/DSA.*7146fc248bf7c656.*SC.*sub.*4096/ElGamal.*0e6f2feced5d0e7f.*')
+ 
+         # Make sure we can verify signature
+         ret, _, err = run_proc(RNP, ['--homedir', RNPDIR2, '--verify', data_path('test_messages/message.txt.signed-dsa4096')])

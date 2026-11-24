@@ -1,0 +1,116 @@
+Patch-Source: https://github.com/rnpgp/rnp/commit/2d8bde73321b0a3db26258731fff6348c4f06f6d
+Fixes: 244 - rnp_tests.test_cipher_aes_128_ocb (Failed)
+---
+From 2d8bde73321b0a3db26258731fff6348c4f06f6d Mon Sep 17 00:00:00 2001
+From: Ronald Tse <ronald.tse@ribose.com>
+Date: Mon, 20 Jul 2026 18:04:01 +0800
+Subject: [PATCH] Delay Botan cipher start() until first update()/finish().
+
+Botan requires AEAD associated data to be set after set_key() but
+before start(). Since 3.13 this is strictly enforced, so calling
+set_ad() after set_iv() (which called start()) failed with
+'Invalid state: expr !m_L->initialized() was false' for OCB.
+
+Cache IV and AD instead, and actually start the cipher on the first
+update()/finish() call, setting associated data beforehand.
+---
+ src/lib/crypto/cipher_botan.cpp | 37 +++++++++++++++++++++++++++++++--
+ src/lib/crypto/cipher_botan.hpp |  8 +++++++
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/src/lib/crypto/cipher_botan.cpp b/src/lib/crypto/cipher_botan.cpp
+index 6f4a4fcf28..7f2011f5e4 100644
+--- a/src/lib/crypto/cipher_botan.cpp
++++ b/src/lib/crypto/cipher_botan.cpp
+@@ -142,7 +142,10 @@ bool
+ Cipher_Botan::set_iv(const uint8_t *iv, size_t iv_length)
+ {
+     try {
+-        m_cipher->start(iv, iv_length);
++        /* Cache the IV, delaying the start() call until first update()/finish() call.
++         * Botan requires associated data to be set before start(), while rnp's
++         * interface allows set_ad() to be called after set_iv(). */
++        m_iv.assign(iv, iv + iv_length);
+         m_buf.reserve(this->update_granularity());
+     } catch (const std::exception &e) {
+         RNP_LOG("Failed to set IV: %s", e.what());
+@@ -155,8 +158,12 @@ bool
+ Cipher_Botan::set_ad(const uint8_t *ad, size_t ad_length)
+ {
+     assert(m_cipher->authenticated());
++    if (m_started) {
++        RNP_LOG("Failed to set AAD: cipher is already started.");
++        return false;
++    }
+     try {
+-        dynamic_cast<Botan::AEAD_Mode &>(*m_cipher).set_associated_data(ad, ad_length);
++        m_ad.assign(ad, ad + ad_length);
+     } catch (const std::exception &e) {
+         RNP_LOG("Failed to set AAD: %s", e.what());
+         return false;
+@@ -164,6 +171,26 @@ Cipher_Botan::set_ad(const uint8_t *ad, size_t ad_length)
+     return true;
+ }
+ 
++bool
++Cipher_Botan::start()
++{
++    if (m_started) {
++        return true;
++    }
++    try {
++        if (m_cipher->authenticated() && !m_ad.empty()) {
++            dynamic_cast<Botan::AEAD_Mode &>(*m_cipher)
++              .set_associated_data(m_ad.data(), m_ad.size());
++        }
++        m_cipher->start(m_iv.data(), m_iv.size());
++        m_started = true;
++    } catch (const std::exception &e) {
++        RNP_LOG("Failed to start cipher: %s", e.what());
++        return false;
++    }
++    return true;
++}
++
+ bool
+ Cipher_Botan::update(uint8_t *      output,
+                      size_t         output_length,
+@@ -172,6 +199,9 @@ Cipher_Botan::update(uint8_t *      output,
+                      size_t         input_length,
+                      size_t *       input_consumed)
+ {
++    if (!start()) {
++        return false;
++    }
+     try {
+         size_t ud = this->update_granularity();
+         m_buf.resize(ud);
+@@ -205,6 +235,9 @@ Cipher_Botan::finish(uint8_t *      output,
+                      size_t         input_length,
+                      size_t *       input_consumed)
+ {
++    if (!start()) {
++        return false;
++    }
+     try {
+         *input_consumed = 0;
+         *output_written = 0;
+diff --git a/src/lib/crypto/cipher_botan.hpp b/src/lib/crypto/cipher_botan.hpp
+index 517d38b6af..445c8c41ce 100644
+--- a/src/lib/crypto/cipher_botan.hpp
++++ b/src/lib/crypto/cipher_botan.hpp
+@@ -66,6 +66,14 @@ class Cipher_Botan : public Cipher {
+ 
+     std::unique_ptr<Botan::Cipher_Mode> m_cipher;
+     std::vector<uint8_t>                m_buf;
++    std::vector<uint8_t>                m_iv;
++    std::vector<uint8_t>                m_ad;
++    bool                                m_started = false;
++
++    /* Actually start the cipher, setting associated data beforehand if needed. Botan
++     * requires associated data to be set after set_key() but before start(), so the
++     * start() call is delayed until the first update()/finish() call. */
++    bool start();
+ 
+     static Cipher_Botan *create(pgp_symm_alg_t alg, const std::string &name, bool encrypt);
+ };
