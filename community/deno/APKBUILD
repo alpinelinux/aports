@@ -38,12 +38,14 @@ makedepends="
 	zlib-ng-dev
 	zstd-dev
 	"
+# util-linux-misc: provides `script`, which is used by tty_test.ts (unit_node)
 checkdepends="
 	bash
 	coreutils-env
 	curl
 	nodejs
 	npm
+	util-linux-misc
 	"
 subpackages="
 	$pkgname-bash-completion
@@ -74,12 +76,17 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/denoland/deno/releases/downl
 	v8-use-system-icu.patch
 	disable-core-defaults.patch
 	use-system-libs.patch
-	ignore-tests-broken-on-ci.patch
 	tests-musl-compat.patch
 	tests-disable-upgrade.patch
 	tests-fix-sh-path.patch
 	tests-ignore-flaky.patch
 	tests-ignore-broken.patch
+	tests-skip-temporal.patch
+	tests-target-dir.patch
+	tests-skip-list.patch
+	tests-ignore-env.patch
+	tests-no-hashy.patch
+	tests-skip.list
 	unbundle-ca-certs.patch
 	musl-malloc_trim.patch
 	musl-init-array-args.patch
@@ -87,7 +94,6 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/denoland/deno/releases/downl
 	cargo.lock.patch
 	"
 builddir="$srcdir/deno"
-options="!check"  # FIXME: all tests pass on CI, but some fails on builders
 
 # secfixes:
 #   2.9.8-r0:
@@ -121,6 +127,9 @@ export PKG_CONFIG_ALL_DYNAMIC=1
 
 # Include llvm in PATH (for psm, ring crates).
 export PATH="/usr/lib/llvm$_llvmver/bin:$PATH"
+
+# Use system clang (for v8).
+export CLANG_BASE_PATH="/usr/lib/llvm$_llvmver"
 
 # Use system gn and ninja (for v8).
 export GN=/usr/bin/gn
@@ -177,6 +186,9 @@ export EXTRA_GN_ARGS="use_custom_libcxx=false"
 # -A warnings - silence rust linter warnings
 export RUSTFLAGS="$RUSTFLAGS -C linker=clang++ -C link-arg=-fuse-ld=lld -C link-args=-Wl,-zstack-size=8388608 -A warnings"
 
+# Increase stack size for cargo and rustc to avoid stack overflow.
+export RUST_MIN_STACK="4194304"
+
 # Included limited debug info.
 export CARGO_PROFILE_RELEASE_DEBUG=1
 # Use "thin" instead of "fat" to speed up builds (it costs +4% binary size).
@@ -187,9 +199,13 @@ unset CARGO_PROFILE_RELEASE_OPT_LEVEL
 # Switching to panic=abort is too risky for Deno.
 unset CARGO_PROFILE_RELEASE_PANIC
 
+# We use the release profile even for tests, so they reuse the artifacts built
+# in build() instead of building everything again in the debug profile, which
+# includes compiling v8 from source (that takes hours).
+_cargo_opts="--frozen --release --no-default-features"
+
 # The "v8" feature of deno enables the JS engine, but also the "upgrade"
 # feature (we want to keep it disabled), so we enable the engine directly.
-_cargo_opts="--frozen --no-default-features"
 _cargo_features="deno_core/v8,v8/v8"
 
 prepare() {
@@ -263,18 +279,15 @@ prepare() {
 }
 
 build() {
-	export CLANG_BASE_PATH="$(llvm-config --prefix)"
 	# Build with -g1 instead of -g (which is -g2); -g is added by abuild
 	# after sourcing APKBUILD, so is must be modified in a function.
 	export CFLAGS="${CFLAGS/-g/-g1}"
 	export CXXFLAGS="${CXXFLAGS/-g/-g1}"
-	# Increase stack size for 'cargo build' to avoid stack overflow.
-	export RUST_MIN_STACK="4194304"
 
 	# NOTE: denort is broken (Could not find standalone binary section).
 	# Build only the deno binary; the workspace contains also denort_desktop
 	# and other crates we don't need.
-	cargo auditable build $_cargo_opts --features "$_cargo_features" -p deno --release -vv
+	cargo auditable build $_cargo_opts --features "$_cargo_features" -p deno -vv
 
 	mkdir -p comp
 	local shell; for shell in bash fish zsh; do
@@ -283,18 +296,43 @@ build() {
 }
 
 check() {
-	export CLANG_BASE_PATH="$(llvm-config --prefix)"
 	# Skip some tests that don't work on CI (e.g. webgpu_test).
 	export CI=true
-	# Increase stack size for 'cargo build' to avoid stack overflow.
-	export RUST_MIN_STACK="4194304"
+	# Spec tests that can't work in our build (see tests-skip-list.patch).
+	export DENO_TEST_SKIP_FILE="$srcdir/tests-skip.list"
 
-	# Build tests in release mode to avoid rebuilding v8 again (in debug mode).
-	local cargo_opts="$_cargo_opts --release --no-fail-fast"
+	# Tests of proxy support connect to localhost via a test proxy, which
+	# doesn't work when it's excluded by no_proxy.
+	unset no_proxy NO_PROXY
+
+	# Linking test binaries with v8 needs a lot of memory, so limit the jobs.
+	local cargo_opts="$_cargo_opts --features $_cargo_features --no-fail-fast --jobs 3"
+
+	# Don't test crates that aren't part of the deno package.
+	local exclude=
+	local crate; for crate in \
+		bench_tests \
+		bsdiff_helper \
+		build-your-own-js-snapshot \
+		dcore \
+		deno_bench_util \
+		deno_ops_compile_test_runner \
+		deno_typescript_go_client_rust \
+		denort \
+		denort_desktop
+	do
+		exclude="$exclude --exclude $crate"
+	done
+
+	msg "Building test libraries and server"
+	# cargo test doesn't build cdylibs.
+	cargo build $_cargo_opts --jobs 3 \
+		-p test_ffi -p test_napi -p test_server
 
 	msg "Running tests"
-
-	PATH="$PWD/target/release:$PATH" cargo test $cargo_opts --workspace
+	# Doc tests are skipped, they don't compile.
+	PATH="$PWD/target/release:$PATH" \
+	cargo test $cargo_opts --workspace $exclude --lib --bins --tests
 }
 
 package() {
@@ -329,12 +367,17 @@ c9ebd323b8404dfbcced4118628617081932d14a1e186b7e521a55029cfb91d3fb020e6b688167f7
 93efcf87c4d9ed3dd430d220841a6275794c1bed629da3cbf0d9b7e64e29e8de774392505d3e8220e2666bbac584b1cd0b04910d92807d7d06dd12f9eb980890  v8-use-system-icu.patch
 a30e3c7fa8480f4a10ea4f2f288d0602ea6864ac5788257e7d8b59d6f55ee95c9b36cdd6c1eaeaf32aae774e95462e92bd8d18feb9bded8312d01a905e381163  disable-core-defaults.patch
 1bccf780b5addd890490d94db049a55093e3f32a30d845e0f09f3841cd609ebded499154e26ab8ae3bed30d762e3962110962834d2523c2d7d16b78b8aca278d  use-system-libs.patch
-9e255dc6696917cf5bceaf081aff43e0ce0a56b64910a60bec60f1bf82a7abe72fc88c7ff4629bfa4a2dd1ef6e5428cb1da9d92a2acded7b1a05a06a4793fe6c  ignore-tests-broken-on-ci.patch
 05f0d125786d7f48573e31525c757475635ebd1f414172c207eb1ba79d8e44192ca1534db6834e92740defc0da7b314d6b836d44296727ac8c80db773406b72d  tests-musl-compat.patch
 46f8c23998abb0a38e6982646bf548bce6d4c86f7e5d7ecfec0d4552a50c0e20b017e195bcc1115efadb0bc874dd394a0553537ebab62c686d4e00bfd02ce240  tests-disable-upgrade.patch
 32b0218879ac55dff3997e7a4e08257af51472afb4f8726507a6bedcd98845988739e095089db83119a6e398dd2b5889255139d257ad6063237898816a5253a6  tests-fix-sh-path.patch
 ebc57be0ee0d61dfc150e704c04e8a84627e113eec54661a89de5b974c7e85c8cc8ad50703313ba5fe9a066c63380f798a067536883ef90d3eae02bbc6c58a83  tests-ignore-flaky.patch
-4cfed6f67fe55523a028b5ba6085322b4bb840812160c6e49e2a284213131518c5c7eda599148c27976f2bb6461b6e06812c4c7a75e318ec3153a4924cdc6d84  tests-ignore-broken.patch
+ce673c71508173dba8bbed1fc1c46e4b006ed07495a69d69401775004fafce0708106d91869f71b32f41c2453c6bf516efc2bf78807e2dc0b914fce3e98c2543  tests-ignore-broken.patch
+89c4645395fd6db9c62cac4901c5f6c6379a39952d00d9cf006cabc2e61ba6ebd4a9fc55087226641e8980d3ed87659bca3a32c370e34b5c1de4e9573539c252  tests-skip-temporal.patch
+f9fd8fa954ee3ca6390daf297df5e6fbb4af6add9e7e976f4db1b3201201f244877a8f93d860ed77133d8657995a14caa8f304a553110fc8e8de4d0d3ac40968  tests-target-dir.patch
+c7d9cda1f105d2539db389ec03bb898b34131003fa5505faa821d069b286b4a3ec675e6588a4454f83c3febd968991e566fe1dd6cad3e78aefdd6bd7178f0d5a  tests-skip-list.patch
+9be5525591041b0af95d03dfc316be038abca9b78aea84bc213ee4a118ac71d2231c3c7421109687fe9b303dcfab6e04b40437a391c538d560699dfd2f257d97  tests-ignore-env.patch
+2eb4ba5a415a55705d53db37d297596252035f66e9958633f72c2c9a39bc3dec5024bc4dc17ed33a3c525e4e4ff5b30322a288f738f65812f046b9c749b5d626  tests-no-hashy.patch
+3248299cdc58b13bdc80fa2a0a2e19211abbf1762fc23f70afe6606b439948a40a193659247014ded52673b82ea3c028675f811f2a3fbc82a8cfcb8cd2b630a8  tests-skip.list
 33e09c9c5aa3a29888551fa8b35e8f573423ee3fc88003a8ec685eddcb7b68841e1258f8f5e3de19a9b0e3772d24727e9759f7c2fd1fd7b503720f707b42aa89  unbundle-ca-certs.patch
 7975c679078bbe16e5ce930be798475b7eb1efde9bd55b023f86d1dbdf45796cb6a8644b03a761242d6f3452153f4616a5109b0765395dc721363e5ffd725fc5  musl-malloc_trim.patch
 6ef0a4e16bbc2b568a1087fac923cca90f550dd07e9def5cfd322289e65fbdcb1c5f81fdf672cc8ee9ae02dcd61e95df1d0bbfc7898218fdf56a5964888fd039  musl-init-array-args.patch
