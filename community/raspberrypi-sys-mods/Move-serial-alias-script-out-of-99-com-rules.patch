@@ -1,0 +1,99 @@
+From 15fa44812659b8cfab0b8605ac2b525c1277ff51 Mon Sep 17 00:00:00 2001
+From: macmpi <16296055+macmpi@users.noreply.github.com>
+Date: Tue, 27 Oct 2026 15:47:24 +0100
+Subject: [PATCH] Move serial alias script out of 99-com.rules (#123)
+
+eudev before 3.2.15 truncates PROGRAM at 1 KiB, and its argument splitting doesn't handle the nested quoting in the inline sh -c script, so the rule never ran there.
+
+fixes #122
+---
+ .../raspberrypi-sys-mods/serial-alias-helper  | 39 +++++++++++++++++++
+ usr/lib/udev/rules.d/99-com.rules             | 29 +-------------
+ 2 files changed, 40 insertions(+), 28 deletions(-)
+ create mode 100755 usr/lib/raspberrypi-sys-mods/serial-alias-helper
+
+diff --git a/usr/lib/raspberrypi-sys-mods/serial-alias-helper b/usr/lib/raspberrypi-sys-mods/serial-alias-helper
+new file mode 100755
+index 0000000..c13e103
+--- /dev/null
++++ b/usr/lib/raspberrypi-sys-mods/serial-alias-helper
+@@ -0,0 +1,39 @@
++#!/bin/sh
++
++# POSIX helper script to identify serial port mapping
++
++# udev passes %k (kernel name) as the first argument to the script
++KERNEL_NAME="$1"
++ALIASES='/proc/device-tree/aliases'
++
++# Parse the device path and normalize the soc base addresses
++TTYNODE=$(readlink "/sys/class/tty/$KERNEL_NAME/device" | sed \
++	-e 's|.*/|/soc/serial@|' \
++	-e 's/\..*//' \
++	-e 's/@\(20\|3f\|fe\)/@7e/')
++
++if [ -e "$ALIASES/console" ]; then
++	CONSOLENODE=$(strings "$ALIASES/console")
++	if [ "$TTYNODE" = "$CONSOLENODE" ]; then
++		echo 0
++	elif [ -e "$ALIASES/bluetooth" ] && [ "$TTYNODE/bluetooth" = "$(strings "$ALIASES/bluetooth")" ]; then
++		echo 1
++	elif [ "$TTYNODE" = "$(echo "$CONSOLENODE" | sed -e 's|.*/|/soc/|' -e 's/serial@/serial@10/')" ]; then
++		echo 0
++	elif [ "$TTYNODE" = "$(echo "$CONSOLENODE" | sed 's|.*rp1/serial@|/soc/serial@1f000|')" ]; then
++		echo 0
++	else
++		exit 1
++	fi
++elif [ -e "$ALIASES/serial0" ] && [ "$TTYNODE" = "$(strings "$ALIASES/serial0")" ]; then
++	echo 0
++elif [ -e "$ALIASES/serial1" ] && [ "$TTYNODE" = "$(strings "$ALIASES/serial1")" ]; then
++	echo 1
++elif [ -e "$ALIASES/uart0" ] && [ "$TTYNODE" = "$(strings "$ALIASES/uart0" | sed 's|.*rp1/serial@|/soc/serial@1f000|')" ]; then
++	echo 0
++elif [ -e "$ALIASES/uart10" ] && [ "$TTYNODE" = "$(strings "$ALIASES/uart10" | sed -e 's|.*/|/soc/|' -e 's/serial@/serial@10/')" ]; then
++	echo 0
++else
++	exit 1
++fi
++
+diff --git a/usr/lib/udev/rules.d/99-com.rules b/usr/lib/udev/rules.d/99-com.rules
+index 921e3e4..7157c90 100644
+--- a/usr/lib/udev/rules.d/99-com.rules
++++ b/usr/lib/udev/rules.d/99-com.rules
+@@ -11,34 +11,7 @@ SUBSYSTEM=="gpio", ACTION=="add", PROGRAM="/bin/sh -c 'chgrp -R gpio /sys%p && c
+ # PWM export results in a "change" action on the pwmchip device (not "add" of a new device), so match actions other than "remove".
+ SUBSYSTEM=="pwm", ACTION!="remove", PROGRAM="/bin/sh -c 'chgrp -R gpio /sys%p && chmod -R g=u /sys%p'"
+ 
+-KERNEL=="ttyAMA[0-9]*|ttyS[0-9]*", PROGRAM="/bin/sh -c '\
+-        ALIASES=/proc/device-tree/aliases; \
+-        TTYNODE=$$(readlink /sys/class/tty/%k/device | sed -e 's/.*\\//\\/soc\\/serial@/' -e 's/\\..*//' -e 's/@\\\(20\\\|3f\\\|fe\\\)/@7e/' ); \
+-        if [ -e $$ALIASES/console ]; then \
+-            CONSOLENODE=$$(strings $$ALIASES/console); \
+-            if [ $$TTYNODE = $$CONSOLENODE ]; then \
+-                echo 0; \
+-            elif [ -e $$ALIASES/bluetooth ] && [ $$TTYNODE/bluetooth = $$(strings $$ALIASES/bluetooth) ]; then \
+-                echo 1; \
+-            elif [ $$TTYNODE = $$(echo $$CONSOLENODE | sed -e 's/.*\\//\\/soc\\//' -e 's/serial@/serial@10/' ) ]; then \
+-                echo 0; \
+-            elif [ $$TTYNODE = $$(echo $$CONSOLENODE | sed 's/.*rp1\\/serial@/\\/soc\\/serial@1f000/' ) ]; then \
+-                echo 0; \
+-            else \
+-                exit 1; \
+-            fi \
+-        elif [ -e $$ALIASES/serial0 ] && [ $$TTYNODE = $$(strings $$ALIASES/serial0) ]; then \
+-            echo 0; \
+-        elif [ -e $$ALIASES/serial1 ] && [ $$TTYNODE = $$(strings $$ALIASES/serial1) ]; then \
+-            echo 1; \
+-        elif [ -e $$ALIASES/uart0 ] && [ $$TTYNODE = $$(strings $$ALIASES/uart0 | sed 's/.*rp1\\/serial@/\\/soc\\/serial@1f000/' ) ]; then \
+-            echo 0; \
+-        elif [ -e $$ALIASES/uart10 ] && [ $$TTYNODE = $$(strings $$ALIASES/uart10 | sed -e 's/.*\\//\\/soc\\//' -e 's/serial@/serial@10/' ) ]; then \
+-            echo 0; \
+-        else \
+-            exit 1; \
+-        fi \
+-'", SYMLINK+="serial%c"
++KERNEL=="ttyAMA[0-9]*|ttyS[0-9]*", PROGRAM="/usr/lib/raspberrypi-sys-mods/serial-alias-helper %k", SYMLINK+="serial%c"
+ 
+ ACTION=="add", SUBSYSTEM=="vtconsole", KERNEL=="vtcon1", RUN+="/bin/sh -c '\
+         if echo RPi-Sense FB | cmp -s /sys/class/graphics/fb0/name; then \
