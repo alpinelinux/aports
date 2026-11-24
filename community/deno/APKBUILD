@@ -74,14 +74,17 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/denoland/deno/releases/downl
 	v8-no-execinfo.patch
 	v8-unbundle-toolchain-ar.patch
 	v8-use-system-icu.patch
+	v8-temporal-systemicu.patch
+	v8-temporal-zoneinfo64-length.patch
+	v8-temporal-capi.patch
 	disable-core-defaults.patch
 	use-system-libs.patch
+	temporal-capi-static.patch
 	tests-musl-compat.patch
 	tests-disable-upgrade.patch
 	tests-fix-sh-path.patch
 	tests-ignore-flaky.patch
 	tests-ignore-broken.patch
-	tests-skip-temporal.patch
 	tests-target-dir.patch
 	tests-skip-list.patch
 	tests-ignore-env.patch
@@ -110,10 +113,6 @@ builddir="$srcdir/deno"
 
 # TODO:
 # - build variant without dev tools
-# - enable Temporal (the global Temporal object is undefined now): it needs
-#   v8_enable_temporal_support=true, enable_rust=true and a Rust toolchain
-#   for V8's temporal_capi in the v8 build, which rusty_v8 downloads from
-#   Google's storage (we patch that out in v8-build.patch).
 #
 # NOTES:
 # - deno segfaults when built with is_official_build=true and upstream doesn't
@@ -147,7 +146,7 @@ export NM=llvm-nm
 
 # Flags copied from community/chromium (for building v8)
 export CFLAGS="${CFLAGS/-Os/} -O2 -Wno-unknown-warning-option -Wno-builtin-macro-redefined -Wno-deprecated-declarations"
-export CXXFLAGS="${CXXFLAGS/-Os/} -O2 -Wno-unknown-warning-option -Wno-builtin-macro-redefined -Wno-deprecated-declarations"
+export CXXFLAGS="${CXXFLAGS/-Os/} -O2 -Wno-unknown-warning-option -Wno-builtin-macro-redefined -Wno-deprecated-declarations -Wno-ctad-maybe-unsupported"
 export CPPFLAGS="$CPPFLAGS -D__DATE__=  -D__TIME__=  -D__TIMESTAMP__="
 
 # clang supports stack-clash-protection only on x86(_64), ppc64le and s309x.
@@ -161,6 +160,11 @@ export SAMUFLAGS="$SAMUFLAGS -v"
 
 # Flags for building v8; inspired by community/chromium and
 # https://github.com/12101111/overlay.
+#
+# We build v8 with enable_rust=false (overriding the default in rusty_v8's .gn),
+# even though Temporal is enabled: gn doesn't need to build Rust for Temporal,
+# because temporal_capi is built by cargo and v8 needs only its C++ headers (and
+# a static library for linking gn-built tools; see v8-temporal-capi.patch).
 # Not indented, because gn doesn't accept tabs in the args.
 export GN_ARGS="
 chrome_pgo_phase=0
@@ -177,7 +181,8 @@ symbol_level=0
 use_custom_libcxx=false
 use_sysroot=false
 use_system_libffi=true
-v8_enable_temporal_support=false
+v8_enable_temporal_support=true
+v8_enable_temporal_systemicu=true
 "
 
 export EXTRA_GN_ARGS="use_custom_libcxx=false"
@@ -274,6 +279,14 @@ prepare() {
 	local rusty_v8_ver="$(_crate_ver 'v8')"
 	[ "$rusty_v8_ver" = "$_rusty_v8_ver" ] || die "Update _rusty_v8_ver to $rusty_v8_ver"
 
+	# V8 needs C++ headers of the temporal_capi crate (see v8-temporal-capi.patch).
+	# The epoch (0.2) must match TEMPORAL_CAPI_VERSION_0_2 in v8.
+	local temporal_capi_dir="$(_crate_dir 'temporal_capi' '^0[.]2[.]')"
+	[ -d "$temporal_capi_dir"/bindings/cpp ] \
+		|| die "temporal_capi 0.2.x with bindings/cpp not found, update v8-temporal-capi.patch"
+	mkdir -p vendor/v8/third_party/rust/temporal_capi/bindings
+	cp -r "$temporal_capi_dir"/bindings/cpp vendor/v8/third_party/rust/temporal_capi/bindings/
+
 	# We disable the upgrade feature.
 	rm -rf tests/specs/upgrade
 }
@@ -283,6 +296,16 @@ build() {
 	# after sourcing APKBUILD, so is must be modified in a function.
 	export CFLAGS="${CFLAGS/-g/-g1}"
 	export CXXFLAGS="${CXXFLAGS/-g/-g1}"
+
+	# Static library of temporal_capi for linking V8 tools built by gn (see
+	# temporal-capi-static.patch and v8-temporal-capi.patch). It's not shipped,
+	# so don't bother with LTO and debug info.
+	msg "Building libtemporal_capi_static.a"
+	CARGO_PROFILE_RELEASE_LTO=off \
+	CARGO_PROFILE_RELEASE_DEBUG=0 \
+	cargo build $_cargo_opts -p temporal_capi_static
+	install -D -m644 target/release/libtemporal_capi_static.a \
+		-t vendor/v8/third_party/rust/temporal_capi/lib/
 
 	# NOTE: denort is broken (Could not find standalone binary section).
 	# Build only the deno binary; the workspace contains also denort_desktop
@@ -319,7 +342,8 @@ check() {
 		deno_ops_compile_test_runner \
 		deno_typescript_go_client_rust \
 		denort \
-		denort_desktop
+		denort_desktop \
+		temporal_capi_static
 	do
 		exclude="$exclude --exclude $crate"
 	done
@@ -350,6 +374,13 @@ _crate_ver() {
 		| jq -r ".packages[] | select(.name == \"$1\" and (.version | test(\"$2\"))) | .version"
 }
 
+# Resolves directory of crate $1 in the dependency graph, with a version that
+# satisfies regular expression $2 (default is ".*").
+_crate_dir() {
+	cargo metadata --locked --format-version 1 \
+		| jq -r ".packages[] | select(.name == \"$1\" and (.version | test(\"${2:-.*}\"))) | .manifest_path | sub(\"/Cargo.toml\$\"; \"\")"
+}
+
 sha512sums="
 db7c8296bd61b1112fb41964899f0f279f8261457144512e9f8a3560471d886ed0b5a49a25f93ec1a82a64bf76fc746421c66226ef61d8737ceffc6ca6015793  deno-2.9.8.tar.gz
 92a69341c47b604298b811e930cf8ddd785cdaead07860f00dda0c5f1ef805e169fdf3b32d91819cc59e4ecd01e53dbc1f1a78a8453f34f05994f7addad64d41  deno-rusty_v8-150.4.0.tar.gz
@@ -365,22 +396,25 @@ d5cb8db1440cc32cae35dc88f4c4593d4109fb9d886b17d9cc309c824743aea9c2b06db6b8884756
 c7a406d80a8f63ce2a65de043380f00d7370ceec1bae45d819f741eeb550b8e340224334916f10dd85cc46f6204c7bab0f7d5e0045234e7d790ee63472328454  v8-no-execinfo.patch
 c9ebd323b8404dfbcced4118628617081932d14a1e186b7e521a55029cfb91d3fb020e6b688167f7be0cebcd581e81a0b8322d2dd09dde1911f420f05d096565  v8-unbundle-toolchain-ar.patch
 93efcf87c4d9ed3dd430d220841a6275794c1bed629da3cbf0d9b7e64e29e8de774392505d3e8220e2666bbac584b1cd0b04910d92807d7d06dd12f9eb980890  v8-use-system-icu.patch
+3075df81ea9d448e8ed865dd1c66eb4c276d1243d3af5478360ea7481f54622c80fe5d4deadd7becd1c1fbb1f488c78de64a88355147681aa04e3a7a5bad20af  v8-temporal-systemicu.patch
+28da4c6c8417a740115d4f8c4dd62125a7b1ec12f119f223cd12452caf2509e703e696a4b47e128944e4326e6af8adad95c898ab82618dd547fd07583c0581b5  v8-temporal-zoneinfo64-length.patch
+03c1a40d460528266924e32c97399648f5492c992cea85b33b94985503ab102d8e0e65506a0775eb7174cab00f63d23353c78ac08566f14ae823fe751c76da42  v8-temporal-capi.patch
 a30e3c7fa8480f4a10ea4f2f288d0602ea6864ac5788257e7d8b59d6f55ee95c9b36cdd6c1eaeaf32aae774e95462e92bd8d18feb9bded8312d01a905e381163  disable-core-defaults.patch
 1bccf780b5addd890490d94db049a55093e3f32a30d845e0f09f3841cd609ebded499154e26ab8ae3bed30d762e3962110962834d2523c2d7d16b78b8aca278d  use-system-libs.patch
+400c1ad82435c611f16d1b9c229d9e3dec0bea1d62b77a2b9f43a42787df48527082e52be7515b4abc077b7ed21bd84495331e4460cb247da4503563445a76b4  temporal-capi-static.patch
 05f0d125786d7f48573e31525c757475635ebd1f414172c207eb1ba79d8e44192ca1534db6834e92740defc0da7b314d6b836d44296727ac8c80db773406b72d  tests-musl-compat.patch
 46f8c23998abb0a38e6982646bf548bce6d4c86f7e5d7ecfec0d4552a50c0e20b017e195bcc1115efadb0bc874dd394a0553537ebab62c686d4e00bfd02ce240  tests-disable-upgrade.patch
 32b0218879ac55dff3997e7a4e08257af51472afb4f8726507a6bedcd98845988739e095089db83119a6e398dd2b5889255139d257ad6063237898816a5253a6  tests-fix-sh-path.patch
 ebc57be0ee0d61dfc150e704c04e8a84627e113eec54661a89de5b974c7e85c8cc8ad50703313ba5fe9a066c63380f798a067536883ef90d3eae02bbc6c58a83  tests-ignore-flaky.patch
 ce673c71508173dba8bbed1fc1c46e4b006ed07495a69d69401775004fafce0708106d91869f71b32f41c2453c6bf516efc2bf78807e2dc0b914fce3e98c2543  tests-ignore-broken.patch
-89c4645395fd6db9c62cac4901c5f6c6379a39952d00d9cf006cabc2e61ba6ebd4a9fc55087226641e8980d3ed87659bca3a32c370e34b5c1de4e9573539c252  tests-skip-temporal.patch
 f9fd8fa954ee3ca6390daf297df5e6fbb4af6add9e7e976f4db1b3201201f244877a8f93d860ed77133d8657995a14caa8f304a553110fc8e8de4d0d3ac40968  tests-target-dir.patch
 c7d9cda1f105d2539db389ec03bb898b34131003fa5505faa821d069b286b4a3ec675e6588a4454f83c3febd968991e566fe1dd6cad3e78aefdd6bd7178f0d5a  tests-skip-list.patch
 9be5525591041b0af95d03dfc316be038abca9b78aea84bc213ee4a118ac71d2231c3c7421109687fe9b303dcfab6e04b40437a391c538d560699dfd2f257d97  tests-ignore-env.patch
 2eb4ba5a415a55705d53db37d297596252035f66e9958633f72c2c9a39bc3dec5024bc4dc17ed33a3c525e4e4ff5b30322a288f738f65812f046b9c749b5d626  tests-no-hashy.patch
-3248299cdc58b13bdc80fa2a0a2e19211abbf1762fc23f70afe6606b439948a40a193659247014ded52673b82ea3c028675f811f2a3fbc82a8cfcb8cd2b630a8  tests-skip.list
+8e9be38f4e7a6a97d8e676c3bf1c9f6768b28c989fe0a6f5af00acbd6363f26be550d6b50507958679d6ff22696a2b987d6c26dd5324ea0189288a4effbf459f  tests-skip.list
 33e09c9c5aa3a29888551fa8b35e8f573423ee3fc88003a8ec685eddcb7b68841e1258f8f5e3de19a9b0e3772d24727e9759f7c2fd1fd7b503720f707b42aa89  unbundle-ca-certs.patch
 7975c679078bbe16e5ce930be798475b7eb1efde9bd55b023f86d1dbdf45796cb6a8644b03a761242d6f3452153f4616a5109b0765395dc721363e5ffd725fc5  musl-malloc_trim.patch
 6ef0a4e16bbc2b568a1087fac923cca90f550dd07e9def5cfd322289e65fbdcb1c5f81fdf672cc8ee9ae02dcd61e95df1d0bbfc7898218fdf56a5964888fd039  musl-init-array-args.patch
 a831ec34e3671798559ff90130cfdf1c8209295fa63e213192c8fb89dc4f44e187c9bbe30f75169141394dceee806678349681ee9d916f1006560357dcaf8fa2  http2-nghttp2-1.71-flow-control.patch
-a2a0b5f7bba6dfb0f3ffb4a160d43d0100640034c2708579a3a0a7e70c146644a8938f3179da6cad988d231448d38db0a308c771558c8d3fc985a126d3e9fdb4  cargo.lock.patch
+0b37599e0b5263117305620a944dd0461062c6efac59d7f16f80cf82ffa0c2bda1d49aaaa232efd060f3827c60a0866993d0bf7f9a215dcd66f5ed7bb7370625  cargo.lock.patch
 "
