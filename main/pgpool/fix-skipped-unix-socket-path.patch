@@ -1,0 +1,49 @@
+Patch-Source: https://github.com/pgpool/pgpool2/pull/185
+--
+From: Jakub Jirutka <jakub@jirutka.cz>
+Date: Thu, 26 Nov 2026 11:18:04 +0100
+Subject: [PATCH] Fix heap overflow when a Unix-domain socket path is skipped as too long.
+
+When building the lists of Unix-domain socket addresses from
+`unix_socket_directories` and `pcp_socket_dir`, `PgpoolMain()` skips an
+entry whose path is too long with a WARNING and `continue`. The
+address array is grown by `realloc()` to hold `num_unix_fds + 1`
+(`num_pcp_fds + 1`) elements, but the new element was written at the
+index of the loop counter `i`. Once an entry has been skipped, `i` is
+ahead of the number of stored entries, so the write lands one or more
+elements past the end of the array (heap buffer overflow), and the
+slots in front of it are left uninitialized. The uninitialized slot
+is later passed to `create_unix_domain_socket()` as a path to `unlink()`
+and `bind()`.
+
+Write the new address to the first free slot, `un_addrs[num_unix_fds]`
+(`pcp_un_addrs[num_pcp_fds]`), instead of `un_addrs[i]`
+(`pcp_un_addrs[i]`), so the array stays dense when entries are skipped,
+and matches the indexes used by its consumers.
+
+The problem is triggered only by a too-long directory followed by a
+valid one in `pgpool.conf`, so it needs a misconfiguration by an
+administrator and does not cross a privilege boundary.
+
+diff --git a/src/main/pgpool_main.c b/src/main/pgpool_main.c
+index 7ed3bd4a..847e9e8b 100644
+--- a/src/main/pgpool_main.c
++++ b/src/main/pgpool_main.c
+@@ -352,7 +352,7 @@ PgpoolMain(bool discard_status, bool clear_memcache_oidmaps)
+ 			ereport(FATAL,
+ 					(errmsg("failed to allocate memory in startup process")));
+ 
+-		snprintf(un_addrs[i].sun_path, sizeof(un_addrs[i].sun_path), "%s", unix_domain_socket_path);
++		snprintf(un_addrs[num_unix_fds].sun_path, sizeof(un_addrs[num_unix_fds].sun_path), "%s", unix_domain_socket_path);
+ 		num_unix_fds++;
+ 	}
+ 
+@@ -383,7 +383,7 @@ PgpoolMain(bool discard_status, bool clear_memcache_oidmaps)
+ 			ereport(FATAL,
+ 					(errmsg("failed to allocate memory in startup process")));
+ 
+-		snprintf(pcp_un_addrs[i].sun_path, sizeof(pcp_un_addrs[i].sun_path), "%s", unix_domain_socket_path);
++		snprintf(pcp_un_addrs[num_pcp_fds].sun_path, sizeof(pcp_un_addrs[num_pcp_fds].sun_path), "%s", unix_domain_socket_path);
+ 		num_pcp_fds++;
+ 	}
+ 
