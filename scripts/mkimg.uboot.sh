@@ -22,11 +22,12 @@ profile_uboot() {
 		Tarball.
 		"
 	image_ext="tar.gz"
+	initfs_cmdline="modules=mmc-block,usb-storage quiet"
 	arch="aarch64 armv7 riscv64"
 	kernel_flavors="lts"
 	case "$ARCH" in
 		aarch64|armv7) kernel_addons="xtables-addons";;
 	esac
-	initfs_features="base ext4 kms mmc nvme phy raid scsi squashfs usb virtio"
+	initfs_features="base ext4 kms mmc nvme phy raid rockchip scsi squashfs usb virtio"
 	uboot_install="yes"
 }
