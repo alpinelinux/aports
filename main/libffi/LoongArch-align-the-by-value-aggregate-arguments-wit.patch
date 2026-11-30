@@ -1,0 +1,86 @@
+From 91c567ca545bd99a1725e81d60d7449cb8db9bc0 Mon Sep 17 00:00:00 2001
+From: Xi Ruoyao <xry111@xry111.site>
+Date: Sun, 29 Nov 2026 22:34:25 +0800
+Subject: [PATCH] LoongArch: align the by-value aggregate arguments with
+ alignment above the stack alignment properly
+
+Fixes #1089.
+---
+ src/loongarch/ffi.c | 45 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/src/loongarch/ffi.c b/src/loongarch/ffi.c
+index 4903458e..220f7539 100644
+--- a/src/loongarch/ffi.c
++++ b/src/loongarch/ffi.c
+@@ -274,12 +274,15 @@ static void *
+ allocate_and_copy_struct_to_stack (call_builder *cb, void *data,
+ 				   ffi_type *type)
+ {
+-  size_t dest = cb->next_struct_area - type->size;
++  char *dest = (char *) cb->stack + cb->next_struct_area - type->size;
+ 
+-  dest = FFI_ALIGN_DOWN (dest, type->alignment);
+-  cb->next_struct_area = dest;
++  /* Round the address instead of the offset: $sp is only guaranteed to be
++     16-byte aligned, thus aligning the offset alone is not enough for an
++     alignment above 16.  */
++  dest = (char *) FFI_ALIGN_DOWN (dest, type->alignment);
++  cb->next_struct_area = (size_t) (dest - (char *) cb->stack);
+ 
+-  return memcpy ((char *)cb->stack + dest, data, type->size);
++  return memcpy (dest, data, type->size);
+ }
+ 
+ /* Adds an argument to a call, or a not by reference return value.  */
+@@ -461,7 +464,36 @@ static void
+ ffi_call_int (ffi_cif *cif, void (*fn) (void), void *rvalue, void **avalue,
+ 	      void *closure)
+ {
+-  size_t arg_bytes = FFI_ALIGN (cif->bytes, STKALIGN);
++  size_t struct_max_align = STKALIGN;
++  for (int i = 0; i < cif->nargs; i++)
++    if (cif->arg_types[i]->size > 2 * __SIZEOF_POINTER__
++	&& struct_max_align < cif->arg_types[i]->alignment)
++      struct_max_align = cif->arg_types[i]->alignment;
++
++  /* cif->bytes is estimated by layouting all arguments from lower offset
++     to higher offset (in ffi_prep_cif_core), but our
++     allocate_and_copy_struct_to_stack helper layouts the arguments in a
++     reversed order (higher offset to lower offset).  Consider the k-th
++     field with alignment 2^{q_k}, its offset in the ffi_prep_cif_core
++     layout can be written as p_k 2^{q_k}.  Use X to denote the address of
++     the end of the first argument (i.e. cb.stack + cb.next_struct_area
++     that we'll set below), we can derive a layout properly aligned in
++     [X - Y - cif->bytes, X - Y) from the ffi_prep_cif_core layout (and
++     the layout produced by allocate_and_copy_struct_to_stack is either
++     this layout or a even tighter layout):
++
++     X - Y - (p_k + 1) 2^{q_k} = 0 (mod 2^{q_k})
++
++     An obvious solution is
++
++     Y = X mod 2^{max q_k}
++
++     To avoid overwriting rval_bytes or extra_bytes, we must have
++     X - Y - cif->bytes >= cb.stack, meaning arg_bytes = X - cb.stack >=
++     cif->bytes + Y.  We cannot know X before allocation, so use the maximum
++     possible value of Y, i.e. 2^{max q_k} - 1.  */
++  size_t arg_bytes = FFI_ALIGN (cif->bytes + struct_max_align - 1,
++				STKALIGN);
+ 
+   /* This is a conservative estimate, assuming a complex return value and
+      that all remaining arguments are long long / __int128 */
+@@ -477,7 +509,8 @@ ffi_call_int (ffi_cif *cif, void (*fn) (void), void *rvalue, void **avalue,
+      than the argument region, so we need to allocate the frame and the
+      return value after the arguments in a single allocation.  */
+   size_t alloc_base;
+-  /* Argument region must be 16-byte aligned in LP64 ABIs.  */
++  /* Argument region (i.e. the $sp when the callee starts) must be 16-byte
++     aligned in all LoongArch ABIs.  */
+   if (_Alignof(max_align_t) >= STKALIGN)
+     /* Since sizeof long double is normally 16, the compiler will
+        guarantee alloca alignment to at least that much.  */
+-- 
+2.56.1
+
