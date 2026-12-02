@@ -1,0 +1,89 @@
+Subject: [PATCH] Treat udev as disabled when it is not running
+
+When built with --enable-udev_sync, libdm and lvm rely on udev to create
+device nodes and /dev/<vg>/<lv> symlinks unless DM_DISABLE_UDEV is set.
+On systems without udev (initramfs, mdev) nothing creates the nodes and
+boot fails.
+
+Behave as if DM_DISABLE_UDEV was set when udev is not running. This only
+uses internal helpers, so the libdevmapper ABI is unchanged.
+
+Similar to https://gitlab.com/lvmteam/lvm2/-/merge_requests/234 but
+without exporting new symbols.
+
+See: https://gitlab.alpinelinux.org/alpine/aports/-/work_items/18471
+---
+--- a/lib/commands/toolcontext.c
++++ b/lib/commands/toolcontext.c
+@@ -460,8 +460,8 @@
+ 
+ static int _check_disable_udev(const char *msg)
+ {
+-	if (getenv("DM_DISABLE_UDEV")) {
+-		log_very_verbose("DM_DISABLE_UDEV environment variable set.");
++	if (udev_is_disabled()) {
++		log_very_verbose("DM_DISABLE_UDEV environment variable set or udev not running.");
+ 		log_very_verbose("Overriding configuration to use udev_rules=0, udev_sync=0, verify_udev_operations=1.");
+ 		log_very_verbose("LVM will %s.", msg);
+ 		return 1;
+--- a/lib/misc/lvm-wrappers.h
++++ b/lib/misc/lvm-wrappers.h
+@@ -17,12 +17,29 @@
+ #define LVM_WRAPPERS_H
+ 
+ #include <stddef.h>
++#include <stdlib.h>
+ 
+ int udev_init_library_context(void);
+ void *udev_get_library_context(void);
+ void udev_fin_library_context(void);
+ int udev_is_running(void);
+ 
++/*
++ * Udev interaction is disabled either explicitly with DM_DISABLE_UDEV
++ * or implicitly when udev is not running. Keep this in sync with
++ * _do_lib_init() in libdm/libdm-common.c.
++ */
++static inline int udev_is_disabled(void)
++{
++	if (getenv("DM_DISABLE_UDEV"))
++		return 1;
++#ifdef UDEV_SYNC_SUPPORT
++	return !udev_is_running();
++#else
++	return 0;
++#endif
++}
++
+ int lvm_getpagesize(void);
+ 
+ /*
+--- a/libdm/libdm-common.c
++++ b/libdm/libdm-common.c
+@@ -113,6 +113,10 @@
+ 
+ static pthread_once_t _lib_init_once = PTHREAD_ONCE_INIT;
+ 
++#ifdef UDEV_SYNC_SUPPORT
++static int _check_udev_is_running(void);
++#endif
++
+ static void _do_lib_init(void)
+ {
+ 	const char *env;
+@@ -121,6 +125,15 @@
+ 
+ 	if (getenv("DM_DISABLE_UDEV"))
+ 		_udev_disabled = 1;
++#ifdef UDEV_SYNC_SUPPORT
++	/*
++	 * Behave as if DM_DISABLE_UDEV was set when udev is not running,
++	 * e.g. in initramfs or on systems using mdev, so that libdm
++	 * creates the device nodes itself.
++	 */
++	else if (!_check_udev_is_running())
++		_udev_disabled = 1;
++#endif
+ 
+ 	_name_mangling_mode = DEFAULT_DM_NAME_MANGLING;
+ 	if ((env = getenv(DM_DEFAULT_NAME_MANGLING_MODE_ENV_VAR_NAME))) {
