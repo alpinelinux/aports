@@ -1,0 +1,193 @@
+From 872e0a75974c7b24168f0a9dc494da3f6f9c692b Mon Sep 17 00:00:00 2001
+From: Andrew Cooper <andrew.cooper3@citrix.com>
+Date: Mon, 23 Nov 2026 12:19:18 +0000
+Subject: x86/pv: Always provide addr_size and policy for emulation
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+pv_emulate_sw_interrupt() fails to provide addr_size to the emulator which
+causes truncation of %rip before fetching.
+
+The original report also noted that this allowed feeding in of a different
+instruction which could fall over a NULL cpu_policy pointer.  A separate
+report against Xen 4.19 noted that this also allowed hitting a BUG() in
+ModRM/SIB handling.  This BUG() was changed to ASSERT_UNREACHABLE() and a
+failsafe path in commit b8cdfac2be38 ("x86emul: drop and avoid use of BUG()")
+in Xen 4.20.
+
+The pv_emulate_sw_interrupt() path can only be hit in a guest which has
+registered a trap_table entry for anything besides INT $0x80 (which is handled
+specially).  This is expected to be a rare configuration.
+
+In PV context, on a system with SMAP this will be a clean crash.  Without
+SMAP, data can be read from a guest page at 0, but there will be no adverse
+effects (pv_emulate_sw_interrupt() checks strictly for INT $N instructions, so
+will reject any instruction which performed a policy check.)
+
+What the reports didn't notice was that the NULL cpu_policy pointer problem is
+reachable from pv_emulate_gate_op() too for PV32 guests.  Fix this up.
+
+Auditing of addr_size setup showed that both pv_emulate_privileged_op() and
+pv_ro_page_fault() set it up incorrectly.  A PV64 guest can write a descriptor
+with both .L and .DB set, but would be prohibited from loading it into CS on
+real hardware, meaning that our check of the CS descriptor must do the same.
+pv_ro_page_fault() assumes PV64 domains are always running in a 64bit code
+segment.
+
+Finally, as cpu_policy and addr_size are clearly mandatory fields, ASSERT()
+their presence in x86emul_decode().
+
+This is XSA-551 / CVE-2026-142568.
+
+Fixes: a934a600c454 ("x86/pv: Don't assume that INT $imm8 instructions are two bytes long")
+Fixes: 346666c4bdf7 ("x86/emul: Don't use the ->cpuid() hook for feature checks")
+Reported-by: Roger Pau Monné <roger.pau@amd.com>
+OSS-Scanner-ID: ANT-2026-F0DKW3GH
+Signed-off-by: Andrew Cooper <andrew.cooper3@citrix.com>
+Reviewed-by: Roger Pau Monné <roger.pau@amd.com>
+
+diff --git a/xen/arch/x86/pv/emul-gate-op.c b/xen/arch/x86/pv/emul-gate-op.c
+index 05262a983a77..9f6a3b70b7e6 100644
+--- a/xen/arch/x86/pv/emul-gate-op.c
++++ b/xen/arch/x86/pv/emul-gate-op.c
+@@ -200,7 +200,8 @@ void pv_emulate_gate_op(struct cpu_user_regs *regs)
+         return;
+     }
+ 
+-    ctxt.ctxt.addr_size = ar & _SEGMENT_DB ? 32 : 16;
++    ctxt.ctxt.cpu_policy = v->domain->arch.cpu_policy;
++    ctxt.ctxt.addr_size = ar & _SEGMENT_DB ? 32 : 16; /* PV32 only. */
+     /* Leave zero in ctxt.ctxt.sp_size, as it's not needed for decoding. */
+     state = x86_decode_insn(&ctxt.ctxt, fetch);
+     ctxt.insn_fetch = false;
+diff --git a/xen/arch/x86/pv/emul-priv-op.c b/xen/arch/x86/pv/emul-priv-op.c
+index 9d41f787f27d..e8e74d6b4ab5 100644
+--- a/xen/arch/x86/pv/emul-priv-op.c
++++ b/xen/arch/x86/pv/emul-priv-op.c
+@@ -1343,9 +1343,12 @@ int pv_emulate_privileged_op(struct cpu_user_regs *regs)
+ {
+     struct vcpu *curr = current;
+     struct domain *currd = curr->domain;
++    bool lma = !is_pv_32bit_domain(currd);
+     struct priv_op_ctxt ctxt = {
+-        .ctxt.regs = regs,
+-        .ctxt.lma = !is_pv_32bit_domain(currd),
++        .ctxt = {
++            .regs = regs,
++            .lma = lma,
++        },
+     };
+     int rc;
+     unsigned int eflags, ar;
+@@ -1357,9 +1360,13 @@ int pv_emulate_privileged_op(struct cpu_user_regs *regs)
+                                   &ctxt.cs.limit, &ar, 1) ||
+          !(ar & _SEGMENT_S) ||
+          !(ar & _SEGMENT_P) ||
+-         !(ar & _SEGMENT_CODE) )
++         !(ar & _SEGMENT_CODE) ||
++         (lma && (ar & _SEGMENT_L) && (ar & _SEGMENT_DB)) )
+         return 0;
+ 
++    if ( !lma )
++        ASSERT((ar & _SEGMENT_L) == 0); /* check_descriptor() rejects L for PV32. */
++
+     /* Mirror virtualized state into EFLAGS. */
+     ASSERT(regs->eflags & X86_EFLAGS_IF);
+     if ( vcpu_info(curr, evtchn_upcall_mask) )
+@@ -1424,9 +1431,13 @@ void pv_emulate_sw_interrupt(struct cpu_user_regs *regs)
+ {
+     struct vcpu *curr = current;
+     struct domain *currd = curr->domain;
++    bool lma = !is_pv_32bit_domain(currd);
+     struct priv_op_ctxt ctxt = {
+-        .ctxt.regs = regs,
+-        .ctxt.lma = !is_pv_32bit_domain(currd),
++        .ctxt = {
++            .regs = regs,
++            .lma = lma,
++            .cpu_policy = currd->arch.cpu_policy,
++        },
+     };
+     struct x86_emulate_state *state;
+     uint8_t vector = regs->error_code >> 3;
+@@ -1436,9 +1447,15 @@ void pv_emulate_sw_interrupt(struct cpu_user_regs *regs)
+                                   &ctxt.cs.limit, &ar, 1) ||
+          !(ar & _SEGMENT_S) ||
+          !(ar & _SEGMENT_P) ||
+-         !(ar & _SEGMENT_CODE) )
++         !(ar & _SEGMENT_CODE) ||
++         (lma && (ar & _SEGMENT_L) && (ar & _SEGMENT_DB)) )
+         goto error;
+ 
++    if ( !lma )
++        ASSERT((ar & _SEGMENT_L) == 0); /* check_descriptor() rejects L for PV32. */
++
++    ctxt.ctxt.addr_size = ar & _SEGMENT_L ? 64 : ar & _SEGMENT_DB ? 32 : 16;
++    /* Leave zero in ctxt.ctxt.sp_size, as it's not needed. */
+     state = x86_decode_insn(&ctxt.ctxt, insn_fetch);
+     if ( IS_ERR_OR_NULL(state) )
+         goto error;
+diff --git a/xen/arch/x86/pv/ro-page-fault.c b/xen/arch/x86/pv/ro-page-fault.c
+index f6baf371926b..1aa19a9d32f3 100644
+--- a/xen/arch/x86/pv/ro-page-fault.c
++++ b/xen/arch/x86/pv/ro-page-fault.c
+@@ -415,15 +415,16 @@ static int mmio_ro_do_page_fault(struct x86_emulate_ctxt *ctxt,
+ 
+ int pv_ro_page_fault(unsigned long addr, struct cpu_user_regs *regs)
+ {
+-    l1_pgentry_t pte;
+-    const struct domain *currd = current->domain;
+-    unsigned int addr_size = is_pv_32bit_domain(currd) ? 32 : BITS_PER_LONG;
++    const struct vcpu *curr = current;
++    const struct domain *currd = curr->domain;
++    bool lma = !is_pv_32bit_domain(currd);
+     struct x86_emulate_ctxt ctxt = {
+         .regs      = regs,
+-        .addr_size = addr_size,
+-        .sp_size   = addr_size,
+-        .lma       = addr_size > 32,
++        .lma       = lma,
+     };
++    unsigned int ar, addr_size;
++    unsigned long base, limit;
++    l1_pgentry_t pte;
+     int rc;
+     bool mmio_ro;
+ 
+@@ -437,6 +438,20 @@ int pv_ro_page_fault(unsigned long addr, struct cpu_user_regs *regs)
+     if ( ((l1e_get_flags(pte) & (_PAGE_PRESENT | _PAGE_RW)) != _PAGE_PRESENT) )
+         return 0;
+ 
++    if ( !pv_emul_read_descriptor(regs->cs, curr, &base, &limit, &ar, true) ||
++         !(ar & _SEGMENT_S) ||
++         !(ar & _SEGMENT_P) ||
++         !(ar & _SEGMENT_CODE) ||
++         (lma && (ar & _SEGMENT_L) && (ar & _SEGMENT_DB)) )
++        return 0;
++
++    if ( !lma )
++        ASSERT((ar & _SEGMENT_L) == 0); /* check_descriptor() rejects L for PV32. */
++
++    addr_size = ar & _SEGMENT_L ? 64 : ar & _SEGMENT_DB ? 32 : 16;
++    ctxt.addr_size = addr_size;
++    ctxt.sp_size = addr_size;
++
+     mmio_ro = is_hardware_domain(currd) &&
+               rangeset_contains_singleton(mmio_ro_ranges, l1e_get_pfn(pte));
+     if ( mmio_ro )
+diff --git a/xen/arch/x86/x86_emulate/decode.c b/xen/arch/x86/x86_emulate/decode.c
+index dd51c04c9e32..07a6b08cb2c7 100644
+--- a/xen/arch/x86/x86_emulate/decode.c
++++ b/xen/arch/x86/x86_emulate/decode.c
+@@ -1041,6 +1041,10 @@ int x86emul_decode(struct x86_emulate_state *s,
+     int rc = X86EMUL_OKAY;
+ 
+     ASSERT(ops->insn_fetch);
++    ASSERT(ctxt->addr_size == 64 ||
++           ctxt->addr_size == 32 ||
++           ctxt->addr_size == 16);
++    ASSERT(ctxt->cpu_policy);
+ 
+     memset(s, 0, sizeof(*s));
+     s->ea.type = OP_NONE;

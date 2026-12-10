@@ -1,0 +1,71 @@
+From 3ca8515cc157e812db94b46891dbe280cdb4d638 Mon Sep 17 00:00:00 2001
+From: Teddy Astie <teddy.astie@vates.tech>
+Date: Thu, 10 Dec 2026 17:03:50 +0100
+Subject: compat/memory: Skip copy-out for translated guests in
+ XENMEM_increase_reservation
+
+For XENMEM_increase_reservation, compat_memory_op() points the native
+extent_start handle into the per-vCPU argument translation area, but skips
+copying the guest's list there: the list is output only (and only for
+non-translated guests), increase_reservation() storing an MFN for every
+extent it allocates.
+
+Since d18627583df2 ("memory: don't hand MFN info to translated guests"),
+increase_reservation() no longer writes to the list for translated
+domains.  The compat copy-back loop however still reads every completed
+slot, and so picks up whatever an earlier compat hypercall on this vCPU
+left in the translation area.  If that value doesn't fit in 32 bits, the
+BUG_ON() there fires.  A 32-bit HVM or PVH guest kernel can arrange for
+this, e.g. with a preceding zero-extent XENMEM_exchange, whose native
+out.extent_start handle lands in slot 0, and so crash the host.  Smaller
+values are copied into the guest's array, which the native hypercall
+leaves untouched.
+
+Fix it by suppressing the copy-out for the XENMEM_increase_reservation
+case if the subject domain is a translated one, by passing a null handle
+to do_memory_op(), which the copy-out code already recognizes. This then
+matches the check in native increase_reservation().
+
+This is XSA-550 / CVE-2026-142567.
+
+Fixes: d18627583df2 ("memory: don't hand MFN info to translated guests")
+Signed-off-by: Teddy Astie <teddy.astie@vates.tech>
+Signed-off-by: Jan Beulich <jbeulich@suse.com>
+Acked-by: Andrew Cooper <andrew.cooper3@citrix.com>
+
+diff --git a/xen/common/compat/memory.c b/xen/common/compat/memory.c
+index 2ec3a3a1db2c..aff7934549e7 100644
+--- a/xen/common/compat/memory.c
++++ b/xen/common/compat/memory.c
+@@ -86,6 +86,8 @@ int compat_memory_op(unsigned int cmd, XEN_GUEST_HANDLE_PARAM(void) arg)
+             struct compat_mem_access_op mao;
+             struct compat_mem_acquire_resource mar;
+         } cmp;
++        struct domain *d;
++        bool translated;
+ 
+         set_xen_guest_handle(nat.hnd, COMPAT_ARG_XLAT_VIRT_BASE);
+         split = 0;
+@@ -107,6 +109,12 @@ int compat_memory_op(unsigned int cmd, XEN_GUEST_HANDLE_PARAM(void) arg)
+                  !compat_handle_okay(cmp.rsrv.extent_start, cmp.rsrv.nr_extents) )
+                 return start_extent;
+ 
++            d = rcu_lock_domain_by_any_id(cmp.rsrv.domid);
++            if ( !d )
++                return start_extent;
++            translated = paging_mode_translate(d);
++            rcu_unlock_domain(d);
++
+             end_extent = start_extent + (COMPAT_ARG_XLAT_SIZE - sizeof(*nat.rsrv)) /
+                                         sizeof(*space);
+             if ( end_extent > cmp.rsrv.nr_extents )
+@@ -116,7 +124,8 @@ int compat_memory_op(unsigned int cmd, XEN_GUEST_HANDLE_PARAM(void) arg)
+ #define XLAT_memory_reservation_HNDL_extent_start(_d_, _s_) \
+             do \
+             { \
+-                if ( !compat_handle_is_null((_s_)->extent_start) ) \
++                if ( !compat_handle_is_null((_s_)->extent_start) && \
++                     (op != XENMEM_increase_reservation || !translated) ) \
+                 { \
+                     set_xen_guest_handle((_d_)->extent_start, space - start_extent); \
+                     if ( op != XENMEM_increase_reservation ) \
