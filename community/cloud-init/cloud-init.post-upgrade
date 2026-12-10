@@ -1,0 +1,51 @@
+#!/bin/sh
+
+# CVE-2026-122155 / GHSA-wc3f-vmp9-4rp3: cloud-init < 26.2.1 wrote the
+# datasource metadata ('ds' key) unredacted to the world-readable
+# /run/cloud-init/instance-data.json. /run is regenerated on reboot, so
+# rewrite the file now for systems that are already running.
+
+json=/run/cloud-init/instance-data.json
+pkl=/var/lib/cloud/instance/obj.pkl
+
+[ -f "$json" ] || exit 0
+
+if grep -q '"admin_pass"' "$json" 2>/dev/null; then
+	leaked=1
+fi
+
+# Bypass __pycache__ so stale bytecode from a not yet upgraded
+# cloud-init-pyc package cannot be used, and refuse to succeed unless
+# the rewritten file really has the 'ds' key redacted.
+if python3 -B -X pycache_prefix=/nonexistent - "$pkl" "$json" <<-'EOF' >/dev/null 2>&1
+	import json, sys
+	from cloudinit.sources import pkl_load
+	ds = pkl_load(sys.argv[1])
+	if ds is None or not ds.persist_instance_data(write_cache=False):
+	    sys.exit(1)
+	with open(sys.argv[2]) as f:
+	    if not isinstance(json.load(f).get("ds"), str):
+	        sys.exit(1)
+	EOF
+then
+	echo "cloud-init: regenerated $json with sensitive metadata redacted"
+else
+	chmod 0600 "$json"
+	cat >&2 <<-EOF
+	!!
+	!! cloud-init: could not regenerate $json, made it readable by root only until next boot
+	!!
+	EOF
+fi
+
+if [ -n "$leaked" ]; then
+	cat >&2 <<-EOF
+	!!
+	!! cloud-init: WARNING: the OpenStack config drive admin_pass was readable by
+	!! all local users (CVE-2026-122155). If untrusted users had access to this
+	!! system, change the password that was set from admin_pass.
+	!!
+	EOF
+fi
+
+exit 0
