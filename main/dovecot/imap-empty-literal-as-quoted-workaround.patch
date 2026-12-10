@@ -1,0 +1,215 @@
+From e675b9f5ac4505490e7f83872ae17dd979e99480 Mon Sep 17 00:00:00 2001
+From: Aki Tuomi <aki.tuomi@open-xchange.com>
+Date: Tue, 24 Nov 2026 11:18:16 +0000
+Subject: [PATCH 1/2] imap: imap-fetch-body - Add get_value_prefix() helper
+
+Build the " {size}" and " ~{size}" prefix of BODY, BINARY and RFC822*
+values in one place. The sent output is byte-identical to before.
+
+(cherry picked from commit 8168caed7e4b6d5d49b444de604a2efd3bc62ca8)
+---
+ src/imap/imap-fetch-body.c | 29 ++++++++++++++++++-----------
+ 1 file changed, 18 insertions(+), 11 deletions(-)
+
+diff --git a/src/imap/imap-fetch-body.c b/src/imap/imap-fetch-body.c
+index b4afd2276d..dc52d6cb53 100644
+--- a/src/imap/imap-fetch-body.c
++++ b/src/imap/imap-fetch-body.c
+@@ -75,6 +75,13 @@ static const char *get_body_name(const struct imap_fetch_body_data *body)
+ 	return str_c(str);
+ }
+ 
++static const char *get_value_prefix(uoff_t size, bool literal8)
++{
++	/* The returned string includes the leading space. */
++	return t_strdup_printf(" %s{%"PRIuUOFF_T"}\r\n",
++			       literal8 ? "~" : "", size);
++}
++
+ static string_t *get_prefix(struct imap_fetch_state *state,
+ 			    const struct imap_fetch_body_data *body,
+ 			    uoff_t size, bool has_nuls)
+@@ -89,12 +96,12 @@ static string_t *get_prefix(struct imap_fetch_state *state,
+ 
+ 	str_append(str, get_body_name(body));
+ 
+-	if (size == UOFF_T_MAX)
++	if (size == UOFF_T_MAX) {
+ 		str_append(str, " NIL");
+-	else if (has_nuls && body->binary)
+-		str_printfa(str, " ~{%"PRIuUOFF_T"}\r\n", size);
+-	else
+-		str_printfa(str, " {%"PRIuUOFF_T"}\r\n", size);
++	} else {
++		str_append(str, get_value_prefix(size,
++						 has_nuls && body->binary));
++	}
+ 	return str;
+ }
+ 
+@@ -505,8 +512,8 @@ fetch_rfc822(struct imap_fetch_context *ctx, struct mail *mail,
+ 	if (fetch_and_free_msgpart(ctx, mail, &msgpart) < 0)
+ 		return -1;
+ 
+-	str = t_strdup_printf(" RFC822 {%"PRIuUOFF_T"}\r\n",
+-			      ctx->state.cur_size);
++	str = t_strconcat(" RFC822",
++			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+@@ -528,8 +535,8 @@ fetch_rfc822_header(struct imap_fetch_context *ctx,
+ 	if (fetch_and_free_msgpart(ctx, mail, &msgpart) < 0)
+ 		return -1;
+ 
+-	str = t_strdup_printf(" RFC822.HEADER {%"PRIuUOFF_T"}\r\n",
+-			      ctx->state.cur_size);
++	str = t_strconcat(" RFC822.HEADER",
++			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+@@ -551,8 +558,8 @@ fetch_rfc822_text(struct imap_fetch_context *ctx, struct mail *mail,
+ 	if (fetch_and_free_msgpart(ctx, mail, &msgpart) < 0)
+ 		return -1;
+ 
+-	str = t_strdup_printf(" RFC822.TEXT {%"PRIuUOFF_T"}\r\n",
+-			      ctx->state.cur_size);
++	str = t_strconcat(" RFC822.TEXT",
++			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+-- 
+2.56.1
+
+
+From b28c6ec81908ee89c5b4cb7ce5c9638558cf0c27 Mon Sep 17 00:00:00 2001
+From: Aki Tuomi <aki.tuomi@open-xchange.com>
+Date: Tue, 24 Nov 2026 11:19:51 +0000
+Subject: [PATCH 2/2] imap: Add empty-literal-as-quoted client workaround
+
+iOS Mail has a bug where it stalls for about 90 seconds after a
+zero-length literal "{0}", e.g. for a BODY[1]<offset.length> past the end
+of the section. With imap_client_workarounds = empty-literal-as-quoted an
+empty BODY, BINARY, RFC822, RFC822.HEADER or RFC822.TEXT value is sent as
+"" instead. Only FETCH is covered, not URLFETCH or GETMETADATA.
+
+Based-on-patch-by: Christian Grossegger <chr.grossegger@gmail.com>
+(cherry picked from commit c105c90e2439b11b9db9e13c3d97aeb02a24af20)
+---
+ src/imap/imap-fetch-body.c | 26 +++++++++++++++++++-------
+ src/imap/imap-settings.c   |  1 +
+ src/imap/imap-settings.h   |  3 ++-
+ 3 files changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/src/imap/imap-fetch-body.c b/src/imap/imap-fetch-body.c
+index dc52d6cb53..c255753a96 100644
+--- a/src/imap/imap-fetch-body.c
++++ b/src/imap/imap-fetch-body.c
+@@ -75,17 +75,26 @@ static const char *get_body_name(const struct imap_fetch_body_data *body)
+ 	return str_c(str);
+ }
+ 
+-static const char *get_value_prefix(uoff_t size, bool literal8)
++static const char *
++get_value_prefix(const struct imap_fetch_context *ctx, uoff_t size,
++		 bool literal8)
+ {
+ 	/* The returned string includes the leading space. */
++
++	/* iOS Mail stalls on a zero-length literal. */
++	if (size == 0 &&
++	    (ctx->client->set->parsed_workarounds &
++	     WORKAROUND_EMPTY_LITERAL_AS_QUOTED) != 0)
++		return " \"\"";
+ 	return t_strdup_printf(" %s{%"PRIuUOFF_T"}\r\n",
+ 			       literal8 ? "~" : "", size);
+ }
+ 
+-static string_t *get_prefix(struct imap_fetch_state *state,
++static string_t *get_prefix(struct imap_fetch_context *ctx,
+ 			    const struct imap_fetch_body_data *body,
+ 			    uoff_t size, bool has_nuls)
+ {
++	struct imap_fetch_state *state = &ctx->state;
+ 	string_t *str;
+ 
+ 	str = t_str_new(128);
+@@ -99,7 +108,7 @@ static string_t *get_prefix(struct imap_fetch_state *state,
+ 	if (size == UOFF_T_MAX) {
+ 		str_append(str, " NIL");
+ 	} else {
+-		str_append(str, get_value_prefix(size,
++		str_append(str, get_value_prefix(ctx, size,
+ 						 has_nuls && body->binary));
+ 	}
+ 	return str;
+@@ -208,7 +217,7 @@ static int fetch_body_msgpart(struct imap_fetch_context *ctx, struct mail *mail,
+ 	ctx->state.cur_human_name = get_body_human_name(ctx->ctx_pool, body);
+ 
+ 	fetch_state_update_stats(ctx, body->msgpart);
+-	str = get_prefix(&ctx->state, body, ctx->state.cur_size,
++	str = get_prefix(ctx, body, ctx->state.cur_size,
+ 			 result.binary_decoded_input_has_nuls);
+ 	o_stream_nsend(ctx->client->output, str_data(str), str_len(str));
+ 
+@@ -513,7 +522,8 @@ fetch_rfc822(struct imap_fetch_context *ctx, struct mail *mail,
+ 		return -1;
+ 
+ 	str = t_strconcat(" RFC822",
+-			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
++			  get_value_prefix(ctx, ctx->state.cur_size, FALSE),
++			  NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+@@ -536,7 +546,8 @@ fetch_rfc822_header(struct imap_fetch_context *ctx,
+ 		return -1;
+ 
+ 	str = t_strconcat(" RFC822.HEADER",
+-			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
++			  get_value_prefix(ctx, ctx->state.cur_size, FALSE),
++			  NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+@@ -559,7 +570,8 @@ fetch_rfc822_text(struct imap_fetch_context *ctx, struct mail *mail,
+ 		return -1;
+ 
+ 	str = t_strconcat(" RFC822.TEXT",
+-			  get_value_prefix(ctx->state.cur_size, FALSE), NULL);
++			  get_value_prefix(ctx, ctx->state.cur_size, FALSE),
++			  NULL);
+ 	if (ctx->state.cur_first) {
+ 		str++; ctx->state.cur_first = FALSE;
+ 	}
+diff --git a/src/imap/imap-settings.c b/src/imap/imap-settings.c
+index 0fbdf99e38..aafffa1f35 100644
+--- a/src/imap/imap-settings.c
++++ b/src/imap/imap-settings.c
+@@ -204,6 +204,7 @@ static const struct imap_client_workaround_list imap_client_workaround_list[] =
+ 	{ "delay-newmail", WORKAROUND_DELAY_NEWMAIL },
+ 	{ "tb-extra-mailbox-sep", WORKAROUND_TB_EXTRA_MAILBOX_SEP },
+ 	{ "tb-lsub-flags", WORKAROUND_TB_LSUB_FLAGS },
++	{ "empty-literal-as-quoted", WORKAROUND_EMPTY_LITERAL_AS_QUOTED },
+ 	{ NULL, 0 }
+ };
+ 
+diff --git a/src/imap/imap-settings.h b/src/imap/imap-settings.h
+index edc1ea0ce8..92ba4f3292 100644
+--- a/src/imap/imap-settings.h
++++ b/src/imap/imap-settings.h
+@@ -9,7 +9,8 @@ struct mail_user_settings;
+ enum imap_client_workarounds {
+ 	WORKAROUND_DELAY_NEWMAIL		= 0x01,
+ 	WORKAROUND_TB_EXTRA_MAILBOX_SEP		= 0x08,
+-	WORKAROUND_TB_LSUB_FLAGS		= 0x10
++	WORKAROUND_TB_LSUB_FLAGS		= 0x10,
++	WORKAROUND_EMPTY_LITERAL_AS_QUOTED	= 0x20,
+ };
+ 
+ enum imap_client_fetch_failure {
+-- 
+2.56.1
+
