@@ -36,6 +36,7 @@ for dir in $(printf '%s\n' "$@" | sort -r); do
 			elif pg_versions list -q >/dev/null; then
 				pgver=$(pg_versions list | head -n1)
 				echo "* Setting postgresql$pgver as the default version" >&2
+				pg_versions set-default "$pgver"
 
 			# 5. There's no postgresql version installed.
 			else
