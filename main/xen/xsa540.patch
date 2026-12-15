@@ -1,0 +1,244 @@
+From: Roger Pau Monne <roger@xenproject.org>
+Date: Wed, 2 Dec 2026 17:27:18 +0100
+Subject: xen/gnttab: do not free v2 status frames for the lifetime of the
+ domain
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Grant-table status frames are only used when running with v2.  Those status
+frames are allocated and freed as part of changing the grant-table version.
+This leads to several races and bugs:
+
+ - Unlocked read of the m2p in gnttab_unpopulate_status_frames() can free a
+   page that's still in the process of being replaced on the p2m by a
+   different vCPU.  p2m_remove_entry() for example invalidates the m2p
+   entry ahead of clearing the p2m entry, and the TLB flush is only done
+   once the p2m lock is dropped.
+
+ - The status frames are freed without having an owner assigned
+   (page_get_owner() == NULL), and as such mark_page_free() won't mark them
+   as needing a TLB flush before being re-used.  A PV guest can thus keep
+   stale TLB entries pointing to the already freed status frames.
+
+ - A failed v2 -> v1 transition from an HVM/PVH domain that hits the
+   domain_crash() condition in gnttab_unpopulate_status_frames() can leave
+   status frames without a domain owner.  If there are two calls to v2 -> v1
+   transition in parallel, and one fails at this point, the other call will
+   hit the BUG_ON() that checks the page owner.
+
+ - p2m_add_page() sets the m2p of any entries to be modified to
+   INVALID_M2P_ENTRY ahead of doing the p2m changes.  If removing a previous
+   mapping of the new MFN at a different GFN fails, the function returns
+   without restoring the m2p values.  An HVM/PVH domain could make use of
+   that to force status frames m2p entries to be set to INVALID_M2P_ENTRY,
+   while the p2m was not modified.  A later call to
+   gnttab_unpopulate_status_frames() would free the pages while leaving them
+   mapped in the p2m.
+
+Given the number of issues surrounding the dynamic freeing of status frames
+for the v2 -> v1 transition, avoid such freeing and keep the frames for the
+lifetime of the domain once allocated.  It simplifies the logic, and either
+fully solves the issues above, or downgrades them from security issues to
+plain bugs.  For example keeping status frames mapped in the guest p2m
+after the guest has switched from v2 -> v1 is no longer a security issue,
+because the pages are not freed as part of the version switch.
+
+As a result of keeping the frames:
+
+ - The status frames are cleared as part of the version switch, since they
+   are re-used.
+
+ - GNTTABOP_get_status_frames explicitly checks for v2, as the number of
+   status frames is no longer zero when using v1.
+
+ - gnttab_map_frame_begin() no longer needs to take a page reference, which
+   only existed to prevent the frame from being freed.
+
+This is XSA-540 / CVE-2026-142560.
+
+Fixes: 38bfcc165dda ("gnttab: don't blindly free status pages upon version change")
+Signed-off-by: Roger Pau Monné <roger@xenproject.org>
+Acked-by: Andrew Cooper <andrew.cooper3@citrix.com>
+
+diff --git a/xen/arch/arm/mm.c b/xen/arch/arm/mm.c
+index 751f2f42fbf5..4042bb53f119 100644
+--- a/xen/arch/arm/mm.c
++++ b/xen/arch/arm/mm.c
+@@ -278,8 +278,9 @@ int xenmem_add_to_physmap_one(
+ 
+     /*
+      * For XENMAPSPACE_gmfn_foreign if we failed to add the mapping, we need
+-     * to drop the reference we took earlier. In all other cases we need to
+-     * drop any reference we took earlier (perhaps indirectly).
++     * to drop the reference we took earlier. For XENMAPSPACE_grant_table we
++     * need to drop the grant table lock. In all other cases we need to drop
++     * any reference we took earlier.
+      */
+     switch ( space )
+     {
+@@ -289,7 +290,7 @@ int xenmem_add_to_physmap_one(
+         break;
+ 
+     case XENMAPSPACE_grant_table:
+-        gnttab_map_frame_end(d, mfn);
++        gnttab_map_frame_end(d);
+         break;
+ 
+     case XENMAPSPACE_gmfn_foreign:
+diff --git a/xen/arch/x86/mm/p2m.c b/xen/arch/x86/mm/p2m.c
+index 0aa1647fa2f7..7c94af846713 100644
+--- a/xen/arch/x86/mm/p2m.c
++++ b/xen/arch/x86/mm/p2m.c
+@@ -2164,11 +2164,8 @@ int xenmem_add_to_physmap_one(
+         break;
+ 
+     case XENMAPSPACE_grant_table:
+-        /*
+-         * We (gnttab_map_frame_begin()) acquired a lock and took a ref of the
+-         * page underlying the MFN at the top.
+-         */
+-        gnttab_map_frame_end(d, mfn);
++        /* We (gnttab_map_frame_begin()) acquired a lock at the top. */
++        gnttab_map_frame_end(d);
+         break;
+     }
+ 
+diff --git a/xen/common/grant_table.c b/xen/common/grant_table.c
+index d819c78281fc..9d36dd36c580 100644
+--- a/xen/common/grant_table.c
++++ b/xen/common/grant_table.c
+@@ -1359,8 +1359,7 @@ map_grant_ref(
+ 
+     /*
+      * After a v1 -> v2 change behind our backs "ref" may now be out of
+-     * bounds.  While after a v2 -> v1 -> v2 change "ref" would still be
+-     * suitably bounded, the underlying status page may have moved.
++     * bounds, and "status" would still point at the flags of the v1 entry.
+      */
+     if ( evaluate_nospec(rgt->gt_version == 1
+                          ? status != &shah->flags
+@@ -1889,40 +1888,10 @@ gnttab_unpopulate_status_frames(struct domain *d, struct grant_table *gt)
+                 return rc;
+             }
+         }
+-
+-        BUG_ON(page_get_owner(pg) != d);
+-        put_page_alloc_ref(pg);
+-
+-        if ( pg->count_info & ~PGC_xen_heap )
+-        {
+-            if ( paging_mode_translate(d) )
+-            {
+-                gprintk(XENLOG_ERR,
+-                        "Wrong page state %#lx of status frame %u (GFN %#lx)\n",
+-                        pg->count_info, i, gfn_x(gfn));
+-                domain_crash(d);
+-            }
+-            else
+-            {
+-                if ( get_page(pg, d) )
+-                    set_bit(_PGC_allocated, &pg->count_info);
+-                while ( i-- )
+-                    share_xen_page_with_guest(virt_to_page(gt->status[i]),
+-                                              d, SHARE_rw);
+-            }
++        else if ( (pg->count_info & PGC_count_mask) > 1 )
+             return -EBUSY;
+-        }
+-
+-        page_set_owner(pg, NULL);
+     }
+ 
+-    for ( i = 0; i < nr_status_frames(gt); i++ )
+-    {
+-        free_xenheap_page(gt->status[i]);
+-        gt->status[i] = NULL;
+-    }
+-    gt->nr_status_frames = 0;
+-
+     return 0;
+ }
+ 
+@@ -3352,6 +3321,8 @@ gnttab_set_version(XEN_GUEST_HANDLE_PARAM(gnttab_set_version_t) uop)
+     /* Make sure there's no crud left over from the old version. */
+     for ( i = 0; i < nr_grant_frames(gt); i++ )
+         clear_page(gt->shared_raw[i]);
++    for ( i = 0; i < nr_status_frames(gt); i++ )
++        clear_page(gt->status[i]);
+ 
+     /* Restore the first 8 entries (toolstack reserved grants). */
+     if ( gt->gt_version )
+@@ -3434,6 +3405,15 @@ gnttab_get_status_frames(XEN_GUEST_HANDLE_PARAM(gnttab_get_status_frames_t) uop,
+ 
+     grant_read_lock(gt);
+ 
++    if ( unlikely(gt->gt_version != 2) )
++    {
++        gdprintk(XENLOG_INFO,
++                 "Grant table v%u in use by %pd has no status frames\n",
++                 gt->gt_version, d);
++        op.status = GNTST_general_error;
++        goto unlock;
++    }
++
+     if ( unlikely(op.nr_frames > nr_status_frames(gt)) )
+     {
+         gdprintk(XENLOG_INFO, "Requested addresses of d%d for %u grant "
+@@ -4369,28 +4349,14 @@ int gnttab_map_frame_begin(
+     else
+         rc = gnttab_get_shared_frame_mfn(d, idx, mfn);
+ 
+-    if ( !rc )
+-    {
+-        struct page_info *pg = mfn_to_page(*mfn);
+-
+-        /*
+-         * Make sure gnttab_unpopulate_status_frames() won't (successfully)
+-         * free the page until our caller has completed its operation.
+-         */
+-        if ( !get_page(pg, d) )
+-            rc = -EBUSY;
+-    }
+-
+     if ( rc )
+         grant_write_unlock(d->grant_table);
+ 
+     return rc;
+ }
+ 
+-void gnttab_map_frame_end(struct domain *d, mfn_t mfn)
++void gnttab_map_frame_end(struct domain *d)
+ {
+-    put_page(mfn_to_page(mfn));
+-
+     grant_write_unlock(d->grant_table);
+ }
+ 
+diff --git a/xen/include/xen/grant_table.h b/xen/include/xen/grant_table.h
+index afdba2045c31..334db2fde7c3 100644
+--- a/xen/include/xen/grant_table.h
++++ b/xen/include/xen/grant_table.h
+@@ -62,11 +62,11 @@ int mem_sharing_gref_to_gfn(struct grant_table *gt, grant_ref_t ref,
+ 
+ /*
+  * These need to be used as a pair, as the first (in the success case) returns
+- * with a lock and page reference held which the second needs to drop.
++ * with a lock which the second needs to drop.
+  */
+ int gnttab_map_frame_begin(struct domain *d, unsigned long idx, gfn_t gfn,
+                            mfn_t *mfn);
+-void gnttab_map_frame_end(struct domain *d, mfn_t mfn);
++void gnttab_map_frame_end(struct domain *d);
+ 
+ unsigned int gnttab_resource_max_frames(const struct domain *d, unsigned int id);
+ 
+@@ -111,7 +111,7 @@ static inline int gnttab_map_frame_begin(struct domain *d, unsigned long idx,
+     return -EINVAL;
+ }
+ 
+-static inline void gnttab_map_frame_end(struct domain *d, mfn_t mfn) {}
++static inline void gnttab_map_frame_end(struct domain *d) {}
+ 
+ static inline unsigned int gnttab_resource_max_frames(
+     const struct domain *d, unsigned int id)
