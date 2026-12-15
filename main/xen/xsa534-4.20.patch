@@ -1,0 +1,245 @@
+From: George Dunlap <gwd@xenproject.org>
+Subject: x86/xpti: give each per-CPU root page-table its own per-domain L3
+
+XPTI gives each pCPU a root page-table of its own, which the pCPU runs
+on in guest mode while a 64-bit PV guest using XPTI is in context.  Of
+Xen it maps the entry code and stubs, the read-only M2P, this pCPU's
+stack, IDT and TSS, and, in the per-domain slot, the PV domain's whole
+per-domain L3, which paravirt_ctxt_switch_to() installs at every switch
+to a PV vCPU.  So in guest mode the pCPU maps whatever the PV domain
+keeps in its per-domain area: the GDT/LDT area, the mapcache, and the
+argument translation area.
+
+Guest mode and the entry and exit paths use, with the root page-table
+loaded, only the first: the guest's GDT and LDT, which the CPU reads on
+event delivery, IRET, segment loads and VERW, and of which the pCPU's
+own GDT frame is a page.  The entry paths switch to Xen's page-tables
+before they use anything else of the per-domain area, and the exit path
+is done with it before it loads the root page-table.  The other two
+are mapped in guest mode only because they share the L3:
+
+ - The mapcache, domain-wide for PV guests, maps the pages Xen is
+   accessing transiently on behalf of any of the domain's vCPUs, while
+   it accesses them.  Release builds give a PV domain one only where
+   memory can lie beyond the full directmap's reach; debug builds
+   always do.
+
+ - The argument translation area is empty for a 64-bit PV domain: only
+   32-bit PV guests, which do not use XPTI, and HVM guests have one.
+
+Give each root page-table an L3 of its own instead, from the domain
+heap on the pCPU's node, mapped globally.  paravirt_ctxt_switch_to()
+copies the PV domain's GDT/LDT entry into it where it used to install
+the domain's whole L3, and nothing else is mapped there.  So in guest
+mode the pCPU maps, of the per-domain area, the GDT/LDT area of the PV
+domain last switched to on it, and no longer the mapcache nor the
+argument translation area.  This holds for every XPTI user, whatever
+asi= says.  Details:
+
+ - The domain's GDT/LDT entry is read once, when the domain's first
+   vCPU has its GDT/LDT mapping (pv_vcpu_initialise()), and kept with
+   the domain.  The L2 behind it is created then and freed with the
+   rest of the per-domain area, so the entry does not change while the
+   domain lives.  paravirt_ctxt_switch_to() runs in __context_switch()
+   with interrupts off and current already the incoming vCPU, where a
+   transient mapping would complete the lazy switch and re-enter
+   __context_switch(): hence the cached entry, and the global mapping
+   of the L3.
+
+ - update_xen_slot_in_full_gdt() maps the pCPU's GDT frame, and the
+   LDT is mapped on demand, into L1s below the domain's GDT/LDT L2,
+   which the root page-table now refers to directly: the GDT and LDT
+   seen in guest mode are the same as before.  So is the read-only
+   window onto each vCPU's root page-table that make_cr3() keeps there
+   since 288fb61585 ("x86/pv: map each vCPU's root page table in its
+   per-domain area"), which the exit path reads before it loads the
+   root page-table.
+
+ - No TLB flush is added.  The GDT/LDT entry is written where the
+   domain's L3 used to be installed, in __context_switch() ahead of
+   write_ptbase().  Before the root page-table can be loaded again,
+   switch_cr3_cr4() there invalidates every non-global translation and
+   paging-structure cache entry: by INVPCID if the new CR4 has PCIDE
+   set, by the CR4 write if PCIDE goes from set to clear (the CR3 write
+   then has NOFLUSH set), and by the CR3 write if PCIDE stays clear.
+   XPTI domains run with CR4.PGE clear, so the root page-table has no
+   global translations.  The root page-table's per-domain slot no
+   longer changes.  Like the slot before it, the entry is not cleared
+   when the PV vCPU is switched out, nor when its domain is destroyed:
+   the next switch to a PV vCPU on the pCPU rewrites it before the root
+   page-table is loaded again.
+
+ - The cost, where XPTI is enabled: one domain-heap page per pCPU,
+   which goes with the root page-table when the pCPU goes offline and
+   comes back with it, and an 8-byte entry per PV domain.  The switch
+   writes an L3 entry where it wrote an L4 entry.
+
+ - The L3 is per pCPU rather than per PV domain using XPTI.  One per
+   domain, installed at switch-in as the domain's own L3 was, would do
+   for the GDT/LDT entry alone, but only an L3 of the pCPU's own can
+   also map something of that pCPU's in the per-domain area, as
+   per-pCPU stacks there would need.
+
+ - 32-bit PV guests do not use XPTI: their entry is written as the
+   domain's L3 was, and not used.  PV guests in shadow mode have the
+   same per-domain L3 as others, so the same entry.
+
+This is XSA-534 / CVE-2026-142561.
+
+Assisted-by: Claude Code:claude-opus-5-5
+Signed-off-by: George Dunlap <gwd@xenproject.org>
+Reviewed-by: Jan Beulich <jbeulich@suse.com>
+
+--- a/xen/arch/x86/domain.c
++++ b/xen/arch/x86/domain.c
+@@ -1898,12 +1898,11 @@ void cf_check paravirt_ctxt_switch_from(
+ 
+ void cf_check paravirt_ctxt_switch_to(struct vcpu *v)
+ {
+-    root_pgentry_t *root_pgt = this_cpu(root_pgt);
++    l3_pgentry_t *perdom_l3t = this_cpu(perdom_l3t);
+ 
+-    if ( root_pgt )
+-        root_pgt[root_table_offset(PERDOMAIN_VIRT_START)] =
+-            l4e_from_page(v->domain->arch.perdomain_l3_pg,
+-                          __PAGE_HYPERVISOR_RW);
++    if ( perdom_l3t )
++        l3e_write(&perdom_l3t[l3_table_offset(GDT_LDT_VIRT_START)],
++                  v->domain->arch.pv.gdt_ldt_l3e);
+ 
+     if ( unlikely(v->arch.dr7 & DR7_ACTIVE_MASK) )
+         activate_debugregs(v);
+--- a/xen/arch/x86/include/asm/domain.h
++++ b/xen/arch/x86/include/asm/domain.h
+@@ -272,6 +272,13 @@ struct pv_domain
+ {
+     l1_pgentry_t **gdt_ldt_l1tab;
+ 
++    /*
++     * When XPTI is enabled for any domain, the per-domain L3's entry for the
++     * GDT/LDT sub-area, which paravirt_ctxt_switch_to() copies into XPTI's
++     * per-CPU page-tables.
++     */
++    l3_pgentry_t gdt_ldt_l3e;
++
+     atomic_t nr_l4_pages;
+ 
+     /* Is a 32-bit PV guest? */
+--- a/xen/arch/x86/include/asm/processor.h
++++ b/xen/arch/x86/include/asm/processor.h
+@@ -374,6 +374,7 @@ extern idt_entry_t idt_table[];
+ extern idt_entry_t *idt_tables[];
+ 
+ DECLARE_PER_CPU(root_pgentry_t *, root_pgt);
++DECLARE_PER_CPU(l3_pgentry_t *, perdom_l3t);
+ 
+ /* vCPU of the currently loaded page-tables. */
+ DECLARE_PER_CPU(struct vcpu *, pgtable_vcpu);
+--- a/xen/arch/x86/pv/domain.c
++++ b/xen/arch/x86/pv/domain.c
+@@ -340,6 +340,29 @@ int pv_vcpu_initialise(struct vcpu *v)
+     if ( rc )
+         return rc;
+ 
++    /*
++     * Record the domain's GDT/LDT entry for XPTI's page-tables: the first
++     * vCPU's GDT/LDT mapping, just created, sets it up, and it stays until
++     * the domain is destroyed.
++     */
++    if ( (opt_xpti_hwdom || opt_xpti_domu) &&
++         !l3e_get_intpte(d->arch.pv.gdt_ldt_l3e) )
++    {
++        const l3_pgentry_t *l3t = __map_domain_page(d->arch.perdomain_l3_pg);
++        l3_pgentry_t l3e = l3t[l3_table_offset(GDT_LDT_VIRT_START)];
++
++        unmap_domain_page(l3t);
++
++        if ( !(l3e_get_flags(l3e) & _PAGE_PRESENT) )
++        {
++            ASSERT_UNREACHABLE();
++            rc = -EINVAL;
++            goto done;
++        }
++
++        d->arch.pv.gdt_ldt_l3e = l3e;
++    }
++
+     BUILD_BUG_ON(X86_NR_VECTORS * sizeof(*v->arch.pv.trap_ctxt) >
+                  PAGE_SIZE);
+     v->arch.pv.trap_ctxt = xzalloc_array(struct trap_info, X86_NR_VECTORS);
+--- a/xen/arch/x86/smpboot.c
++++ b/xen/arch/x86/smpboot.c
+@@ -846,6 +846,14 @@ static int clone_mapping(const void *ptr
+ 
+ DEFINE_PER_CPU(root_pgentry_t *, root_pgt);
+ 
++/*
++ * The L3 behind the per-domain slot of the CPU's root_pgt, which maps, of the
++ * per-domain area, only the GDT/LDT sub-area of the PV domain last switched
++ * to.  Mapped globally: the context switch updates it
++ * (paravirt_ctxt_switch_to()).
++ */
++DEFINE_PER_CPU(l3_pgentry_t *, perdom_l3t);
++
+ static root_pgentry_t common_pgt;
+ 
+ extern const char _stextentry[], _etextentry[];
+@@ -854,6 +862,8 @@ int setup_cpu_root_pgt(unsigned int cpu)
+ {
+     root_pgentry_t *rpt;
+     unsigned int off;
++    struct page_info *pg;
++    l3_pgentry_t *l3t;
+     int rc;
+ 
+     if ( !opt_xpti_hwdom && !opt_xpti_domu )
+@@ -869,7 +879,27 @@ int setup_cpu_root_pgt(unsigned int cpu)
+     rpt[root_table_offset(RO_MPT_VIRT_START)] =
+         idle_pg_table[root_table_offset(RO_MPT_VIRT_START)];
+     /* SH_LINEAR_PT inserted together with guest mappings. */
+-    /* PERDOMAIN inserted during context switch. */
++
++    /*
++     * PERDOMAIN: an L3 of this CPU's own.  With this loaded, guest mode
++     * and the entry and exit paths use only the GDT/LDT sub-area of the
++     * per-domain area, whose entry is copied in at context switch.
++     */
++    pg = alloc_domheap_page(NULL, MEMF_node(cpu_to_node(cpu)));
++    if ( !pg )
++        return -ENOMEM;
++
++    l3t = __map_domain_page_global(pg);
++    if ( !l3t )
++    {
++        free_domheap_page(pg);
++        return -ENOMEM;
++    }
++
++    clear_page(l3t);
++    per_cpu(perdom_l3t, cpu) = l3t;
++    rpt[root_table_offset(PERDOMAIN_VIRT_START)] =
++        l4e_from_page(pg, __PAGE_HYPERVISOR_RW);
+ 
+     /* One-time setup of common_pgt, which maps .text.entry and the stubs. */
+     if ( unlikely(!root_get_intpte(common_pgt)) )
+@@ -919,6 +949,20 @@ static void cleanup_cpu_root_pgt(unsigne
+ 
+     per_cpu(root_pgt, cpu) = NULL;
+ 
++    /*
++     * The per-domain L3 refers to a page-table it does not own, a PV domain's
++     * GDT/LDT L2: it goes alone.
++     */
++    if ( per_cpu(perdom_l3t, cpu) )
++    {
++        struct page_info *pg =
++            l4e_get_page(rpt[root_table_offset(PERDOMAIN_VIRT_START)]);
++
++        unmap_domain_page_global(per_cpu(perdom_l3t, cpu));
++        per_cpu(perdom_l3t, cpu) = NULL;
++        free_domheap_page(pg);
++    }
++
+     for ( r = root_table_offset(DIRECTMAP_VIRT_START);
+           r < root_table_offset(HYPERVISOR_VIRT_END); ++r )
+     {
