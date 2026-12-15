@@ -1,0 +1,84 @@
+From a00279bc19a805379d6d264bc7ca4213a303b156 Mon Sep 17 00:00:00 2001
+From: Roger Pau Monne <roger.pau@amd.com>
+Date: Mon, 14 Dec 2026 21:36:56 +0100
+Subject: xen: restrict registration of guest physical areas to the current
+ vCPU
+
+VCPUOP_register_vcpu_time_phys_area and
+VCPUOP_register_runstate_phys_area permanently map a page of the guest
+into Xen for the purposes of updating it periodically.  Unregistering or
+registering again replaces the mapping: the previous page is then
+unmapped and released.  Both operations accept any vCPU of the calling
+domain.  When the vCPU is not the current one, map_guest_area() pauses
+it while the mapping is replaced.
+
+The teardown is racy as there's no locking that ensures the mapping is
+not in use when it's torn down.  Start by disallowing the usage of the
+register hypercalls from remote vCPUs.  There's no need for this
+functionality, and it only makes fixing the teardown race more complex.
+
+This is part of XSA-552 / CVE-2026-142569.
+
+Fixes: d5df44275e7a ("domain: introduce GADDR based runstate area registration alternative")
+Fixes: 60e544a8c58f ("x86: introduce GADDR based secondary time area registration alternative")
+OSS-Scanner-ID: ANT-2026-DRP8AK39
+Signed-off-by: Roger Pau Monne <roger.pau@amd.com>
+Reviewed-by: Andrew Cooper <andrew.cooper3@citrix.com>
+
+diff --git a/xen/arch/x86/domain.c b/xen/arch/x86/domain.c
+index 221852b72372..11106a14647c 100644
+--- a/xen/arch/x86/domain.c
++++ b/xen/arch/x86/domain.c
+@@ -1723,6 +1723,10 @@ long do_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+         if ( 0 /* TODO: Dom's XENFEAT_vcpu_time_phys_area setting */ )
+             break;
+ 
++        rc = -EXDEV;
++        if ( v != current )
++            break;
++
+         rc = -EFAULT;
+         if ( copy_from_guest(&area.addr.p, arg, 1) )
+             break;
+diff --git a/xen/arch/x86/x86_64/domain.c b/xen/arch/x86/x86_64/domain.c
+index 533b0b21a00e..2255d51097d8 100644
+--- a/xen/arch/x86/x86_64/domain.c
++++ b/xen/arch/x86/x86_64/domain.c
+@@ -83,6 +83,10 @@ compat_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+     {
+         struct compat_vcpu_register_runstate_memory_area area;
+ 
++        rc = -EXDEV;
++        if ( v != current )
++            break;
++
+         rc = -EFAULT;
+         if ( copy_from_guest(&area.addr.p, arg, 1) )
+             break;
+diff --git a/xen/common/domain.c b/xen/common/domain.c
+index 1ab6f2020f66..25f03401f2f1 100644
+--- a/xen/common/domain.c
++++ b/xen/common/domain.c
+@@ -2361,6 +2361,10 @@ long common_vcpu_op(int cmd, struct vcpu *v, XEN_GUEST_HANDLE_PARAM(void) arg)
+         if ( 0 /* TODO: Dom's XENFEAT_runstate_phys_area setting */ )
+             break;
+ 
++        rc = -EXDEV;
++        if ( v != current )
++            break;
++
+         rc = -EFAULT;
+         if ( copy_from_guest(&area.addr.p, arg, 1) )
+             break;
+diff --git a/xen/include/public/vcpu.h b/xen/include/public/vcpu.h
+index 9a8003e3ecbb..815eb16b5360 100644
+--- a/xen/include/public/vcpu.h
++++ b/xen/include/public/vcpu.h
+@@ -233,6 +233,7 @@ DEFINE_XEN_GUEST_HANDLE(vcpu_register_time_memory_area_t);
+  * The respective area may not cross a page boundary.  Pass ~0 to unregister an
+  * area.  Note that as long as an area is registered by physical address, the
+  * linear address based area will not be serviced (updated) by the hypervisor.
++ * A vCPU can only register or unregister its own areas.
+  *
+  * Note that the area registered via VCPUOP_register_runstate_phys_area will
+  * be updated in the same manner as the one registered via virtual address PLUS
