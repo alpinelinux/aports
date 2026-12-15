@@ -1,0 +1,71 @@
+From: Michal Orzel <michal.orzel@amd.com>
+Date: Thu, 3 Dec 2026 12:11:27 +0100
+Subject: [PATCH] xen/arm: Properly validate the gfn in
+ replace_grant_host_mapping()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Unlike x86, on Arm we don't check the gfn provided by the guest if
+it contains a grant mapping or not and if the corresponding mfn equals the
+backing mfn. p2m_remove_mapping() only compares the mfn currently mapped
+with the one provided if the gfn is RAM, grant or foreign mapping. If the
+gfn maps anything else (e.g. empty or MMIO), p2m_set_entry() removes the
+mapping (unless empty) which is not the actual grant mapping. The grant
+unmap operation succeeds, Xen releases the grant and drops the page
+reference but the grantee is still able to access the granted page
+afterwards that could be re-used by Xen or another domain.
+
+Also check that the type of the mapping (read-only vs read-write) matches
+the one the grant was mapped with.
+
+This is XSA-541 / CVE-2026-142562.
+
+Fixes: c66af0ea5dd6 ("xen/arm: implement page reference and gnttab functions needed by grant_table.c")
+Signed-off-by: Michal Orzel <michal.orzel@amd.com>
+Reviewed-by: Julien Grall <jgrall@amazon.com>
+[Adjust to avoid introducing XSA-543 to ARM]
+Signed-off-by: Roger Pau Monné <roger@xenproject.org>
+Reviewed-by: Andrew Cooper <andrew.cooper3@citrix.com>
+---
+ xen/arch/arm/mm.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/xen/arch/arm/mm.c b/xen/arch/arm/mm.c
+index 751f2f42fb..6cc7a845db 100644
+--- a/xen/arch/arm/mm.c
++++ b/xen/arch/arm/mm.c
+@@ -439,11 +439,29 @@ int replace_grant_host_mapping(uint64_t gpaddr, mfn_t frame,
+     gfn_t gfn = gaddr_to_gfn(gpaddr);
+     struct domain *d = current->domain;
+     int rc;
++    mfn_t old_mfn;
++    p2m_type_t type, exp_type = (flags & GNTMAP_readonly) ? p2m_grant_map_ro
++                                                          : p2m_grant_map_rw;
++    struct p2m_domain *p2m = p2m_get_hostp2m(d);
+ 
+     if ( new_gpaddr != 0 || (flags & GNTMAP_contains_pte) )
+         return GNTST_general_error;
+ 
+-    rc = guest_physmap_remove_page(d, gfn, frame, 0);
++    p2m_write_lock(p2m);
++
++    old_mfn = p2m_get_entry(p2m, gfn, &type, NULL, NULL, NULL);
++    if ( type != exp_type || !mfn_eq(old_mfn, frame) )
++    {
++        p2m_write_unlock(p2m);
++        gdprintk(XENLOG_WARNING,
++                 "Old mapping invalid (type %d, mfn %"PRI_mfn", frame %"PRI_mfn")\n",
++                 type, mfn_x(old_mfn), mfn_x(frame));
++        return GNTST_general_error;
++    }
++
++    rc = p2m_set_entry(p2m, gfn, 1, INVALID_MFN, p2m_invalid, p2m_access_rwx);
++
++    p2m_write_unlock(p2m);
+ 
+     return rc ? GNTST_general_error : GNTST_okay;
+ }
+-- 
+2.47.3
+
