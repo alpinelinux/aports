@@ -1,0 +1,340 @@
+From a57c03bdddfdf2662de244fe8b15ef6132e38fa4 Mon Sep 17 00:00:00 2001
+From: Nick Desaulniers <ndesaulniers@google.com>
+Date: Wed, 16 Dec 2026 14:59:41 -0800
+Subject: [PATCH] [CodeGen] Visit bundled operands in
+ LiveRegUnits::stepBackward and accumulate (#247364)
+
+Commit d90f7cb559e3 ("LiveRegUnits: Do not use phys_regs_and_masks")
+switched LiveRegUnits::stepBackward() and LiveRegUnits::accumulate()
+from phys_regs_and_masks(MI) to MI.operands() to avoid std::function
+overhead (since removed in 1bd048532610).
+
+However, MI.operands() only inspects the BUNDLE header instruction, and
+finalizeBundle() does not copy MO_RegisterMask operands onto BUNDLE
+headers. When passes such as RISCVMakeCompressible use RegScavenger
+across a KCFI indirect-call bundle (created by KCFIPass before
+UnpackMachineBundles), LiveRegUnits::accumulate() misses the bundled
+call's register mask and treats caller-saved registers as surviving
+across the call, miscompiling the RISC-V Linux kernel with CONFIG_CFI=y
+after commit 434e4e15f6a3 ("[RISCV] Run MakeCompresible at Os as well
+(#207172)").
+
+Visit const_mi_bundle_ops(MI) when MI.isBundled() while keeping the
+fast MI.operands() path for unbundled instructions, and ignore debug
+operands inside bundles.
+
+Link: https://github.com/ClangBuiltLinux/linux/issues/2170
+Assisted-by: Gemini
+---
+ llvm/lib/CodeGen/LiveRegUnits.cpp             |  48 +++++---
+ .../CodeGen/RISCV/make-compressible-rv64.mir  |  77 +++++++++++++
+ llvm/unittests/CodeGen/CMakeLists.txt         |   1 +
+ llvm/unittests/CodeGen/LiveRegUnitsTest.cpp   | 106 ++++++++++++++++++
+ 4 files changed, 216 insertions(+), 16 deletions(-)
+ create mode 100644 llvm/unittests/CodeGen/LiveRegUnitsTest.cpp
+
+diff --git a/llvm/lib/CodeGen/LiveRegUnits.cpp b/llvm/lib/CodeGen/LiveRegUnits.cpp
+index 7f21e8410fc30..4eaed8ea39741 100644
+--- a/llvm/lib/CodeGen/LiveRegUnits.cpp
++++ b/llvm/lib/CodeGen/LiveRegUnits.cpp
+@@ -42,52 +42,68 @@ void LiveRegUnits::addRegsInMask(const uint32_t *RegMask) {
+   }
+ }
+ 
+-void LiveRegUnits::stepBackward(const MachineInstr &MI) {
+-  assert(!MI.isDebugInstr() &&
+-         "Debug instructions must not affect liveness calculation");
+-
++template <typename RangeT>
++static void stepBackwardImpl(LiveRegUnits &LRU, RangeT &&Ops) {
+   // Remove defined registers and regmask kills from the set.
+-  for (const MachineOperand &MOP : MI.operands()) {
++  for (const MachineOperand &MOP : Ops) {
+     if (MOP.isReg()) {
+-      if (MOP.isDef() && MOP.getReg().isPhysical())
+-        removeReg(MOP.getReg());
++      if (MOP.isDef() && !MOP.isDebug() && MOP.getReg().isPhysical())
++        LRU.removeReg(MOP.getReg());
+       continue;
+     }
+ 
+     if (MOP.isRegMask()) {
+-      removeRegsNotPreserved(MOP.getRegMask());
++      LRU.removeRegsNotPreserved(MOP.getRegMask());
+       continue;
+     }
+   }
+ 
+   // Add uses to the set.
+-  for (const MachineOperand &MOP : MI.operands()) {
+-    if (!MOP.isReg() || !MOP.readsReg())
++  for (const MachineOperand &MOP : Ops) {
++    if (!MOP.isReg() || !MOP.readsReg() || MOP.isDebug())
+       continue;
+ 
+     if (MOP.getReg().isPhysical())
+-      addReg(MOP.getReg());
++      LRU.addReg(MOP.getReg());
+   }
+ }
+ 
+-void LiveRegUnits::accumulate(const MachineInstr &MI) {
++void LiveRegUnits::stepBackward(const MachineInstr &MI) {
++  assert(!MI.isDebugInstr() &&
++         "Debug instructions must not affect liveness calculation");
++
++  if (MI.isBundled())
++    stepBackwardImpl(*this, const_mi_bundle_ops(MI));
++  else
++    stepBackwardImpl(*this, MI.operands());
++}
++
++template <typename RangeT>
++static void accumulateImpl(LiveRegUnits &LRU, RangeT &&Ops) {
+   // Add defs, uses and regmask clobbers to the set.
+-  for (const MachineOperand &MOP : MI.operands()) {
++  for (const MachineOperand &MOP : Ops) {
+     if (MOP.isReg()) {
+-      if (!MOP.getReg().isPhysical())
++      if (MOP.isDebug() || !MOP.getReg().isPhysical())
+         continue;
+       if (MOP.isDef() || MOP.readsReg())
+-        addReg(MOP.getReg());
++        LRU.addReg(MOP.getReg());
+       continue;
+     }
+ 
+     if (MOP.isRegMask()) {
+-      addRegsInMask(MOP.getRegMask());
++      LRU.addRegsInMask(MOP.getRegMask());
+       continue;
+     }
+   }
+ }
+ 
++void LiveRegUnits::accumulate(const MachineInstr &MI) {
++  if (MI.isBundled())
++    accumulateImpl(*this, const_mi_bundle_ops(MI));
++  else
++    accumulateImpl(*this, MI.operands());
++}
++
+ /// Add live-in registers of basic block \p MBB to \p LiveUnits.
+ static void addBlockLiveIns(LiveRegUnits &LiveUnits,
+                             const MachineBasicBlock &MBB) {
+diff --git a/llvm/test/CodeGen/RISCV/make-compressible-rv64.mir b/llvm/test/CodeGen/RISCV/make-compressible-rv64.mir
+index ed3d3e962ff0e..dee00ad44242f 100644
+--- a/llvm/test/CodeGen/RISCV/make-compressible-rv64.mir
++++ b/llvm/test/CodeGen/RISCV/make-compressible-rv64.mir
+@@ -98,6 +98,22 @@
+     ret void
+   }
+ 
++  define void @load_common_ptr_across_kcfi_bundle_no_opt(ptr %p) #0 {
++  entry:
++    %f1 = load volatile ptr, ptr %p, align 8
++    call void %f1() [ "kcfi"(i32 12345678) ]
++    %f2 = load volatile ptr, ptr %p, align 8
++    ret void
++  }
++
++  define void @load_common_ptr_across_kcfi_bundle_csr(ptr %p) #0 {
++  entry:
++    %f1 = load volatile ptr, ptr %p, align 8
++    call void %f1() [ "kcfi"(i32 12345678) ]
++    %f2 = load volatile ptr, ptr %p, align 8
++    ret void
++  }
++
+   attributes #0 = { optsize "target-features"="+c" }
+ 
+ ...
+@@ -328,3 +344,64 @@ body:             |
+     PseudoRET
+ 
+ ...
++---
++name:            load_common_ptr_across_kcfi_bundle_no_opt
++body:             |
++  bb.0:
++    liveins: $x8, $x9, $x18
++
++    ; CHECK-LABEL: name: load_common_ptr_across_kcfi_bundle_no_opt
++    ; CHECK: liveins: $x8, $x9, $x18
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: renamable $x11 = LD renamable $x18, 8 :: (volatile load (s64) from %ir.p)
++    ; CHECK-NEXT: BUNDLE implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31, implicit-def dead $x1, implicit-def $x2, implicit killed $x11 {
++    ; CHECK-NEXT:   KCFI_CHECK $x11, 12345678, implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31
++    ; CHECK-NEXT:   PseudoCALLIndirect killed $x11, csr_ilp32_lp64, implicit-def dead $x1, implicit-def $x2
++    ; CHECK-NEXT: }
++    ; CHECK-NEXT: dead renamable $x11 = LD killed renamable $x18, 0 :: (volatile load (s64) from %ir.p)
++    ; CHECK-NEXT: PseudoRET implicit $x8, implicit $x9
++    renamable $x11 = LD renamable $x18, 8 :: (volatile load (s64) from %ir.p)
++    BUNDLE implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31, implicit-def dead $x1, implicit-def $x2, implicit killed $x11 {
++      KCFI_CHECK $x11, 12345678, implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31
++      PseudoCALLIndirect killed $x11, csr_ilp32_lp64, implicit-def dead $x1, implicit-def $x2
++    }
++    dead renamable $x11 = LD killed renamable $x18, 0 :: (volatile load (s64) from %ir.p)
++    PseudoRET implicit $x8, implicit $x9
++
++...
++---
++name:            load_common_ptr_across_kcfi_bundle_csr
++stack:
++  - { id: 0, type: spill-slot, offset: -8, size: 8, alignment: 8, callee-saved-register: '$x8' }
++body:             |
++  bb.0:
++    liveins: $x8, $x9, $x18
++
++    ; CHECK-LABEL: name: load_common_ptr_across_kcfi_bundle_csr
++    ; CHECK: liveins: $x8, $x9, $x18
++    ; CHECK-NEXT: {{  $}}
++    ; CHECK-NEXT: $x2 = frame-setup ADDI $x2, -16
++    ; CHECK-NEXT: frame-setup SD killed $x8, $x2, 8 :: (store (s64) into %stack.0)
++    ; CHECK-NEXT: $x8 = ADDI $x18, 0
++    ; CHECK-NEXT: renamable $x11 = LD $x8, 8 :: (volatile load (s64) from %ir.p)
++    ; CHECK-NEXT: BUNDLE implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31, implicit-def dead $x1, implicit-def $x2, implicit killed $x11 {
++    ; CHECK-NEXT:   KCFI_CHECK $x11, 12345678, implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31
++    ; CHECK-NEXT:   PseudoCALLIndirect killed $x11, csr_ilp32_lp64, implicit-def dead $x1, implicit-def $x2
++    ; CHECK-NEXT: }
++    ; CHECK-NEXT: dead renamable $x11 = LD killed $x8, 0 :: (volatile load (s64) from %ir.p)
++    ; CHECK-NEXT: $x8 = frame-destroy LD $x2, 8 :: (load (s64) from %stack.0)
++    ; CHECK-NEXT: $x2 = frame-destroy ADDI $x2, 16
++    ; CHECK-NEXT: PseudoRET implicit $x9
++    $x2 = frame-setup ADDI $x2, -16
++    frame-setup SD killed $x8, $x2, 8 :: (store (s64) into %stack.0)
++    renamable $x11 = LD renamable $x18, 8 :: (volatile load (s64) from %ir.p)
++    BUNDLE implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31, implicit-def dead $x1, implicit-def $x2, implicit killed $x11 {
++      KCFI_CHECK $x11, 12345678, implicit-def $x6, implicit-def $x7, implicit-def $x28, implicit-def $x29, implicit-def $x30, implicit-def $x31
++      PseudoCALLIndirect killed $x11, csr_ilp32_lp64, implicit-def dead $x1, implicit-def $x2
++    }
++    dead renamable $x11 = LD killed renamable $x18, 0 :: (volatile load (s64) from %ir.p)
++    $x8 = frame-destroy LD $x2, 8 :: (load (s64) from %stack.0)
++    $x2 = frame-destroy ADDI $x2, 16
++    PseudoRET implicit $x9
++
++...
+diff --git a/llvm/unittests/CodeGen/CMakeLists.txt b/llvm/unittests/CodeGen/CMakeLists.txt
+index 05313b7e28974..43a9e30897b1a 100644
+--- a/llvm/unittests/CodeGen/CMakeLists.txt
++++ b/llvm/unittests/CodeGen/CMakeLists.txt
+@@ -31,6 +31,7 @@ add_llvm_unittest(CodeGenTests
+   DwarfStringPoolEntryRefTest.cpp
+   GCMetadata.cpp
+   InstrRefLDVTest.cpp
++  LiveRegUnitsTest.cpp
+   LowLevelTypeTest.cpp
+   LexicalScopesTest.cpp
+   MachineBasicBlockTest.cpp
+diff --git a/llvm/unittests/CodeGen/LiveRegUnitsTest.cpp b/llvm/unittests/CodeGen/LiveRegUnitsTest.cpp
+new file mode 100644
+index 0000000000000..e7f309b76dd35
+--- /dev/null
++++ b/llvm/unittests/CodeGen/LiveRegUnitsTest.cpp
+@@ -0,0 +1,106 @@
++//===- LiveRegUnitsTest.cpp -----------------------------------------------===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#include "llvm/CodeGen/LiveRegUnits.h"
++#include "CodeGenTestBase.h"
++#include "llvm/CodeGen/RegisterScavenging.h"
++#include "llvm/Config/Targets.h"
++#include "llvm/Support/TargetSelect.h"
++#include "gtest/gtest.h"
++
++using namespace llvm;
++
++namespace {
++
++class LiveRegUnitsBundleTest : public CodeGenTestBase {
++public:
++  static void SetUpTestCase() {
++#if LLVM_HAS_X86_TARGET
++    LLVMInitializeX86TargetInfo();
++    LLVMInitializeX86Target();
++    LLVMInitializeX86TargetMC();
++#else
++    GTEST_SKIP();
++#endif
++  }
++
++  void SetUp() override { setUpImpl("x86_64--", "", ""); }
++
++  MCRegister getRegByName(const TargetRegisterInfo &TRI, StringRef WantedName) {
++    for (unsigned I = 1, E = TRI.getNumRegs(); I != E; ++I) {
++      if (WantedName == TRI.getName(I))
++        return MCRegister(I);
++    }
++    llvm_unreachable("Can't find register by name");
++  }
++};
++
++TEST_F(LiveRegUnitsBundleTest, BundledCallRegMask) {
++  // Simulate a finalized KCFI bundle wrapping KCFI_CHECK + CALL64r where the
++  // csr_64 regmask only appears on the bundled CALL64r instruction, not on the
++  // BUNDLE header. Also include an internal read ($r10) and a bundled debug
++  // operand ($r12) to verify they do not leak into external liveness.
++  StringRef MIRString = R"MIR(
++---
++name:            test_bundled_call
++tracksRegLiveness: true
++body:             |
++  bb.0:
++    liveins: $rdi, $rbx
++    $rcx = COPY $rbx
++    BUNDLE implicit-def $r10, implicit-def $r11, implicit-def $eflags, implicit-def $rsp, implicit-def $ssp, implicit killed $rdi, implicit $rsp, implicit $ssp {
++      KCFI_CHECK $rdi, 12345678, implicit-def $r10, implicit-def $r11, implicit-def $eflags
++      DBG_VALUE debug-use $r12, $noreg
++      CALL64r killed $rdi, csr_64, implicit internal $r10, implicit $rsp, implicit $ssp, implicit-def $rsp, implicit-def $ssp
++    }
++    RET64
++...
++)MIR";
++
++  ASSERT_TRUE(parseMIR(MIRString));
++  MachineFunction &MF = getMF("test_bundled_call");
++  const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
++  MachineBasicBlock &MBB = *MF.begin();
++
++  MCRegister RCX = getRegByName(TRI, "RCX");
++  MCRegister RBX = getRegByName(TRI, "RBX");
++  MCRegister RDI = getRegByName(TRI, "RDI");
++  MCRegister R12 = getRegByName(TRI, "R12");
++  MCRegister R10 = getRegByName(TRI, "R10");
++
++  auto BundleIt = std::next(MBB.begin());
++  ASSERT_TRUE(BundleIt->isBundle());
++
++  // 1. accumulate() must record caller-saved registers clobbered by the
++  // bundled regmask ($rcx), external uses ($rdi), and defs ($r10), while
++  // leaving untouched callee-saved registers ($rbx) and debug uses ($r12)
++  // available.
++  LiveRegUnits Accumulated(TRI);
++  Accumulated.accumulate(*BundleIt);
++  EXPECT_FALSE(Accumulated.available(RCX));
++  EXPECT_FALSE(Accumulated.available(RDI));
++  EXPECT_FALSE(Accumulated.available(R10));
++  EXPECT_TRUE(Accumulated.available(RBX));
++  EXPECT_TRUE(Accumulated.available(R12));
++
++  // 2. stepBackward() must kill caller-saved registers clobbered by the bundled
++  // regmask ($rcx), preserve callee-saved registers ($rbx), not treat internal
++  // or debug reads ($r10, $r12) as live-in uses, and mark external uses ($rdi)
++  // live.
++  LiveRegUnits Live(TRI);
++  Live.addReg(RCX);
++  Live.addReg(RBX);
++  Live.stepBackward(*BundleIt);
++  EXPECT_TRUE(Live.available(RCX));
++  EXPECT_FALSE(Live.available(RBX));
++  EXPECT_FALSE(Live.available(RDI));
++  EXPECT_TRUE(Live.available(R10));
++  EXPECT_TRUE(Live.available(R12));
++}
++
++} // namespace
