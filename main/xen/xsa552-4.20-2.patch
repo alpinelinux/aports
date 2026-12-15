@@ -1,0 +1,148 @@
+From 88cf7d77f24dabfc6fbb1a1170a761db69a5bc8d Mon Sep 17 00:00:00 2001
+From: Roger Pau Monne <roger.pau@amd.com>
+Date: Mon, 14 Dec 2026 21:36:57 +0100
+Subject: x86/time: pause a remote vCPU when forcing an update of its time
+ areas
+
+VCPUOP_register_vcpu_time_memory_area forces an update of the time areas
+of the target vCPU.  The update is done without pausing the remote vCPU
+or taking the domain lock.  Such lockless usage of the time info area of
+a remote vCPU can lead to races with map_guest_area().  If the area is
+replaced or removed while the update is in progress, Xen writes to a
+page that it has already released.
+
+Modify VCPUOP_register_vcpu_time_memory_area so when targeting remote
+vCPUs it pauses the target.  This prevents the race with
+map_guest_area(), as the time info area can only be replaced from the
+same vCPU.
+
+Additionally only update the vCPU info areas when the target is the current
+vCPU, otherwise the update will happen when the vCPU is scheduled in.  This
+is a slight change in behavior, as when returning from the hypercalls
+remote vCPU time info areas might not yet be updated.  vCPUs are not
+supposed to consume remote time areas anyway.
+
+This is part of XSA-552 / CVE-2026-142569.
+
+Fixes: 60e544a8c58f ("x86: introduce GADDR based secondary time area registration alternative")
+OSS-Scanner-ID: ANT-2026-DRP8AK39
+Signed-off-by: Roger Pau Monne <roger.pau@amd.com>
+Reviewed-by: Andrew Cooper <andrew.cooper3@citrix.com>
+
+diff --git a/xen/arch/x86/domain.c b/xen/arch/x86/domain.c
+index 1bea4d362c1b..870da8743c41 100644
+--- a/xen/arch/x86/domain.c
++++ b/xen/arch/x86/domain.c
+@@ -1570,6 +1570,40 @@ time_area_populate(void *map, struct vcpu *v)
+     force_update_secondary_system_time(v, map);
+ }
+ 
++/*
++ * Update the time area handle registered for the vCPU, and update the
++ * contents in the registered area.
++ *
++ * If targetting a remote vCPU:
++ *  - Pause the target to avoid racing with concurrent modifications, which
++ *    may require a continuation.
++ *  - The contents will be updated when the vCPU next schedules in.
++ */
++int update_vcpu_time_handle(struct vcpu *v,
++                            XEN_GUEST_HANDLE(vcpu_time_info_t) h)
++{
++    struct domain *d = v->domain;
++
++    if ( v != current )
++    {
++        if ( !spin_trylock(&d->hypercall_deadlock_mutex) )
++            return -ERESTART;
++
++        vcpu_pause(v);
++
++        spin_unlock(&d->hypercall_deadlock_mutex);
++    }
++
++    v->arch.time_info_guest = h;
++
++    if ( v != current )
++        vcpu_unpause(v);
++    else
++        force_update_vcpu_system_time(v);
++
++    return 0;
++}
++
+ long do_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+ {
+     long rc = 0;
+@@ -1600,11 +1634,10 @@ long do_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+         if ( !guest_handle_okay(area.addr.h, 1) )
+             break;
+ 
+-        rc = 0;
+-        v->arch.time_info_guest = area.addr.h;
+-
+-        force_update_vcpu_system_time(v);
+-
++        rc = update_vcpu_time_handle(v, area.addr.h);
++        if ( rc == -ERESTART )
++            rc = hypercall_create_continuation(__HYPERVISOR_vcpu_op, "iih",
++                                               cmd, vcpuid, arg);
+         break;
+     }
+ 
+diff --git a/xen/arch/x86/include/asm/domain.h b/xen/arch/x86/include/asm/domain.h
+index 3d29f47766e1..3c6c1d40c253 100644
+--- a/xen/arch/x86/include/asm/domain.h
++++ b/xen/arch/x86/include/asm/domain.h
+@@ -693,6 +693,8 @@ bool update_secondary_system_time(struct vcpu *v,
+                                   struct vcpu_time_info *u);
+ void force_update_secondary_system_time(struct vcpu *v,
+                                         struct vcpu_time_info *map);
++int update_vcpu_time_handle(struct vcpu *v,
++                            XEN_GUEST_HANDLE(vcpu_time_info_t) h);
+ 
+ void vcpu_show_registers(const struct vcpu *v);
+ 
+diff --git a/xen/arch/x86/x86_64/domain.c b/xen/arch/x86/x86_64/domain.c
+index 2255d51097d8..abea3882c9d4 100644
+--- a/xen/arch/x86/x86_64/domain.c
++++ b/xen/arch/x86/x86_64/domain.c
+@@ -105,6 +105,7 @@ compat_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+     case VCPUOP_register_vcpu_time_memory_area:
+     {
+         struct compat_vcpu_register_time_memory_area area = { .addr.p = 0 };
++        XEN_GUEST_HANDLE(vcpu_time_info_t) h;
+ 
+         rc = -EFAULT;
+         if ( copy_from_guest(&area.addr.h, arg, 1) )
+@@ -114,11 +115,11 @@ compat_vcpu_op(int cmd, unsigned int vcpuid, XEN_GUEST_HANDLE_PARAM(void) arg)
+              !compat_handle_okay(area.addr.h, 1) )
+             break;
+ 
+-        rc = 0;
+-        guest_from_compat_handle(v->arch.time_info_guest, area.addr.h);
+-
+-        force_update_vcpu_system_time(v);
+-
++        guest_from_compat_handle(h, area.addr.h);
++        rc = update_vcpu_time_handle(v, h);
++        if ( rc == -ERESTART )
++            rc = hypercall_create_continuation(__HYPERVISOR_vcpu_op, "iih",
++                                               cmd, vcpuid, arg);
+         break;
+     }
+ 
+diff --git a/xen/common/domain.c b/xen/common/domain.c
+index f0732cb9f86c..de10feed5c5a 100644
+--- a/xen/common/domain.c
++++ b/xen/common/domain.c
+@@ -1697,7 +1697,8 @@ int map_guest_area(struct vcpu *v, paddr_t gaddr, unsigned int size,
+             write_atomic(&vcpu_info(v, evtchn_pending_sel), ~0);
+         vcpu_mark_events_pending(v);
+ 
+-        force_update_vcpu_system_time(v);
++        if ( v == current )
++            force_update_vcpu_system_time(v);
+     }
+ 
+     if ( v != current )
