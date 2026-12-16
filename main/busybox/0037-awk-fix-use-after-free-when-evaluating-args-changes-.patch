@@ -1,0 +1,240 @@
+From 9759c7280a9441df328c95d24f31f767b6a03188 Mon Sep 17 00:00:00 2001
+From: Natanael Copa <ncopa@alpinelinux.org>
+Date: Wed, 16 Dec 2026 11:53:03 +0100
+Subject: [PATCH] awk: fix use-after-free when evaluating args changes
+ variables
+
+Evaluation of an argument can change or free variables which earlier
+arguments still point to. Example:
+
+	function f() { s = "new"; return "b" }
+	BEGIN { s = "some string" 1; print match(s, f()) }
+
+In [g]sub and gensub, evaluate the regex first, as gawk does. For
+arguments passed by value and for the left side of the ~ operator, use a
+copy unless the remaining arguments are trivially safe.
+
+This includes the awk_sub() case reported by Sanghyun Park
+(CVE-2026-38753).
+
+function                                             old     new   delta
+exec_builtin                                        1237    1516    +279
+args_may_clobber                                       -     102    +102
+evaluate                                            3867    3892     +25
+awk_sub                                              840     789     -51
+------------------------------------------------------------------------------
+(add/remove: 1/0 grow/shrink: 2/1 up/down: 406/-51)           Total: 355 bytes
+
+Signed-off-by: Natanael Copa <ncopa@alpinelinux.org>
+---
+ editors/awk.c       | 64 +++++++++++++++++++++++++++++++++++++++------
+ testsuite/awk.tests | 50 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 106 insertions(+), 8 deletions(-)
+
+diff --git a/editors/awk.c b/editors/awk.c
+index 1bdfee6..9d079c6 100644
+--- a/editors/awk.c
++++ b/editors/awk.c
+@@ -2267,6 +2267,28 @@ static node *nextarg(node **pn)
+ 	return n;
+ }
+ 
++/* Can evaluating this argument list modify, move or free variables?
++ * Only the trivial cases (regex literals, constants, plain variables)
++ * are recognized as safe. NF is not: reading it splits $0.
++ */
++static int args_may_clobber(node *args)
++{
++	while (args) {
++		node *n = nextarg(&args);
++		uint32_t opcls = n->info & OPCLSMASK;
++
++		if (n->info == TI_REGEXP)
++			continue;
++		if (opcls != OC_CONST && opcls != OC_VAR && opcls != OC_FNARG)
++			return 1;
++		if (n->r.n) /* array reference */
++			return 1;
++		if (opcls == OC_VAR && n->l.v == intvar[NF])
++			return 1;
++	}
++	return 0;
++}
++
+ static void hashwalk_init(var *v, xhash *array)
+ {
+ 	hash_item *hi;
+@@ -2552,14 +2574,13 @@ static char *awk_printf(node *n, size_t *len)
+  * If src or dst is NULL, use $0.
+  * If subexp != 0, enable subexpression matching (\0-\9).
+  */
+-static int awk_sub(node *rn, const char *repl, int nm, var *src, var *dest /*,int subexp*/)
++static int awk_sub(regex_t *regex, const char *repl, int nm, var *src, var *dest /*,int subexp*/)
+ {
+ 	char *resbuf;
+ 	const char *sp;
+ 	int match_no, residx, replen, resbufsize;
+ 	int regexec_flags;
+ 	regmatch_t pmatch[10];
+-	regex_t sreg, *regex;
+ 	/* True only if called to implement gensub(): */
+ 	int subexp = (src != dest);
+ #if defined(REG_STARTEND)
+@@ -2572,7 +2593,6 @@ static int awk_sub(node *rn, const char *repl, int nm, var *src, var *dest /*,in
+ 	resbuf = NULL;
+ 	residx = 0;
+ 	match_no = 0;
+-	regex = as_regex(rn, &sreg);
+ 	sp = getvar_s(src ? src : intvar[F0]);
+ #if defined(REG_STARTEND)
+ 	src_string = sp;
+@@ -2665,8 +2685,6 @@ static int awk_sub(node *rn, const char *repl, int nm, var *src, var *dest /*,in
+  ret:
+ 	//bb_error_msg("end sp:'%s'%p", sp,sp);
+ 	setvar_p(dest ? dest : intvar[F0], resbuf);
+-	if (regex == &sreg)
+-		regfree(regex);
+ 	return match_no;
+ }
+ 
+@@ -2728,6 +2746,7 @@ static NOINLINE var *exec_builtin(node *op, var *res)
+ 	node *an[4];
+ 	var *av[4];
+ 	const char *as[4];
++	regex_t sreg, *regex;
+ 	node *spl;
+ 	uint32_t isr, info;
+ 	int nargs;
+@@ -2742,12 +2761,36 @@ static NOINLINE var *exec_builtin(node *op, var *res)
+ #define TMPVAR(i) (tmpvars + (i))
+ 	isr = info = op->info;
+ 	op = op->l.n;
++	n = info & OPNMASK;
+ 
++	regex = NULL;
+ 	av[2] = av[3] = NULL;
+ 	for (i = 0; i < 4 && op; i++) {
+ 		an[i] = nextarg(&op);
++		if (i == 0 && (n == B_ge || n == B_gs || n == B_su)) {
++			/* Evaluate regex before other args: it can run arbitrary code,
++			 * which could invalidate pointers to their values
++			 * (and to the variable we are going to modify).
++			 */
++			regex = as_regex(an[0], &sreg);
++		}
+ 		if (isr & 0x09000000) {
+ 			av[i] = evaluate(an[i], TMPVAR(i));
++			/* If we got a pointer to a live variable (not a temporary),
++			 * evaluation of the remaining args can change or free it.
++			 * Example: function f() { s = "new"; return 1 }
++			 * substr(s, f())
++			 * Use a copy, unless this arg is the one we modify:
++			 * split's array, or [g]sub's target (which is the last arg).
++			 */
++			if (av[i] != TMPVAR(i)
++			 && (an[i]->info & OPCLSMASK) != OC_CONST
++			 && !(n == B_sp && i == 1)
++			 && !((n == B_gs || n == B_su) && i == 2)
++			 && args_may_clobber(op)
++			) {
++				av[i] = copyvar(TMPVAR(i), av[i]);
++			}
+ 			if (isr & 0x08000000)
+ 				as[i] = getvar_s(av[i]);
+ 		}
+@@ -2886,18 +2929,20 @@ static NOINLINE var *exec_builtin(node *op, var *res)
+ 		break;
+ 
+ 	case B_ge: /* gensub(regex, repl, matchnum, string) */
+-		awk_sub(an[0], as[1], /*matchnum:*/getvar_i(av[2]), /*src:*/av[3], /*dst:*/res/*, TRUE*/);
++		awk_sub(regex, as[1], /*matchnum:*/getvar_i(av[2]), /*src:*/av[3], /*dst:*/res/*, TRUE*/);
+ 		break;
+ 
+ 	case B_gs: /* gsub(regex, repl, string) */
+-		setvar_i(res, awk_sub(an[0], as[1], /*matchnum:all*/0, /*src:*/av[2], /*dst:*/av[2]/*, FALSE*/));
++		setvar_i(res, awk_sub(regex, as[1], /*matchnum:all*/0, /*src:*/av[2], /*dst:*/av[2]/*, FALSE*/));
+ 		break;
+ 
+ 	case B_su: /* sub(regex, repl, string) */
+-		setvar_i(res, awk_sub(an[0], as[1], /*matchnum:first*/1, /*src:*/av[2], /*dst:*/av[2]/*, FALSE*/));
++		setvar_i(res, awk_sub(regex, as[1], /*matchnum:first*/1, /*src:*/av[2], /*dst:*/av[2]/*, FALSE*/));
+ 		break;
+ 	}
+ 
++	if (regex == &sreg)
++		regfree(regex);
+ 	nvfree(tmpvars, 4);
+ #undef TMPVAR0
+ #undef TMPVAR1
+@@ -3266,6 +3311,9 @@ static var *evaluate(node *op, var *res)
+ 		case XC( OC_MATCH ):
+ 			debug_printf_eval("MATCH\n");
+ 			op1 = op->r.n;
++			/* Evaluation of regex can change or free L.v */
++			if (L.v != TMPVAR0 && args_may_clobber(op1))
++				L.s = getvar_s(copyvar(TMPVAR0, L.v));
+  re_cont:
+ 			{
+ 				regex_t *re = as_regex(op1, &sreg);
+diff --git a/testsuite/awk.tests b/testsuite/awk.tests
+index f279c67..ee4a397 100755
+--- a/testsuite/awk.tests
++++ b/testsuite/awk.tests
+@@ -624,4 +624,54 @@ testing 'awk sub literal backslash in replacement' \
+ 	'\d\n' \
+ 	'' 'abc\n'
+ 
++# Evaluation of a later argument must not invalidate values of earlier ones.
++# f() changes (and thus frees) the string in s, or reallocates the $N array.
++# Without the fix these are use-after-free: some may pass unless run
++# with CONFIG_DEBUG_SANITIZE=y or under valgrind.
++f='function f(x) { s = "changed to some other long string"; return x } '
++g='function g(x) { $5000 = "z"; return x } '
++s='s = "aaaaaaaaaaaaaaaaaaaaaaaab" 1; '
++testing 'awk sub: regex function assigns to NF used as replacement' \
++	'awk '$sq'function re() { $10 = $NF; return "x" } BEGIN { $1 = "x"; sub(re(), NF, $1); print $1 }'$sq \
++	'10\n' '' ''
++testing 'awk sub: regex function changes replacement variable' \
++	'awk '$sq"$f"'BEGIN { '"$s"'t = "abc"; sub(f("b"), s, t); print t }'$sq \
++	'achanged to some other long stringc\n' '' ''
++testing 'awk gsub: regex function changes replacement variable' \
++	'awk '$sq"$f"'BEGIN { '"$s"'t = "abcb"; print gsub(f("b"), s, t), t }'$sq \
++	'2 achanged to some other long stringcchanged to some other long string\n' '' ''
++testing 'awk gensub: regex function changes replacement variable' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print gensub(f("b"), s, "g", "abc") }'$sq \
++	'achanged to some other long stringc\n' '' ''
++testing 'awk gensub: 3rd arg changes replacement variable' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print gensub("b", s, f("g"), "abc") }'$sq \
++	'aaaaaaaaaaaaaaaaaaaaaaaaab1c\n' '' ''
++testing 'awk sub: target index expression changes replacement variable' \
++	'awk '$sq"$f"'BEGIN { '"$s"'a[1] = "abc"; sub("b", s, a[f(1)]); print a[1] }'$sq \
++	'aaaaaaaaaaaaaaaaaaaaaaaaab1c\n' '' ''
++testing 'awk sub: regex function reallocates fields' \
++	'awk '$sq"$g"'{ sub(g("b"), "X", $1); print $1 }'$sq \
++	'aXc\n' '' 'abc def\n'
++testing 'awk gensub: regex function reallocates fields' \
++	'awk '$sq"$g"'{ print gensub(g("b"), "X", "g", $1) }'$sq \
++	'aXc\n' '' 'abc def\n'
++testing 'awk match: regex function changes string' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print match(s, f("b")) }'$sq \
++	'25\n' '' ''
++testing 'awk ~: regex function changes string' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print (s ~ f("b")) }'$sq \
++	'1\n' '' ''
++testing 'awk split: separator function changes string' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print split(s, a, f("b")), a[2] }'$sq \
++	'2 1\n' '' ''
++testing 'awk index: 2nd arg changes string' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print index(s, f("b")) }'$sq \
++	'25\n' '' ''
++testing 'awk substr: 2nd arg changes string' \
++	'awk '$sq"$f"'BEGIN { '"$s"'print substr(s, f(24)) }'$sq \
++	'ab1\n' '' ''
++testing 'awk substr: 2nd arg deletes array element' \
++	'awk '$sq'function d(x) { delete a; return x } BEGIN { a[1] = "aaaaaaaaaaaaaaaaaaaaaaaab" 1; print substr(a[1], d(24)) }'$sq \
++	'ab1\n' '' ''
++
+ exit $FAILCOUNT
+-- 
+2.56.1
+
