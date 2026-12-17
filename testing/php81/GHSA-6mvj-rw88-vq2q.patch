@@ -1,0 +1,957 @@
+From 709abaef6c91557feae6c012e87aee57e39cb2cb Mon Sep 17 00:00:00 2001
+From: Jakub Zelenka <bukka@php.net>
+Date: Sat, 14 Nov 2026 14:41:17 +0100
+Subject: [PATCH 10/16] Fix GHSA-6mvj-rw88-vq2q: defer Apache ErrorDocument
+ reentry
+
+Apache can redirect a request to a PHP script while PHP is still
+handling that request, most notably to an ErrorDocument when reading
+the request body fails or a response header is rejected. The nested
+request startup and shutdown free state still used by the outer request.
+
+Never start a PHP request inside an active one. Discard the remaining
+output and run the redirected request after the active request has shut
+down. A redirect that is not an error does not abort the script.
+
+If reading the request body fails after the response has started,
+Apache ends the response and the later output is discarded as well.
+
+Subrequests of the active request keep running inside it as includes
+and no longer clear its bailout target.
+
+(cherry picked from commit 0c69d11206801343dab346d883829a9971ed8aee)
+---
+ sapi/apache2handler/php_apache.h              |  18 +-
+ sapi/apache2handler/php_functions.c           |  25 +-
+ sapi/apache2handler/sapi_apache2.c            | 253 +++++++++++++++---
+ .../ghsa-6mvj-rw88-vq2q-body-script.phpt      |  53 ++++
+ .../ghsa-6mvj-rw88-vq2q-body-startup.phpt     |  51 ++++
+ .../tests/ghsa-6mvj-rw88-vq2q-cache.phpt      |  72 +++++
+ .../tests/ghsa-6mvj-rw88-vq2q-header.phpt     |  45 ++++
+ .../tests/ghsa-6mvj-rw88-vq2q-late-body.phpt  |  47 ++++
+ .../tests/include-ssi-virtual.phpt            |  69 +++++
+ .../tests/internal-filter-names.phpt          |  31 +++
+ .../tests/virtual-client-disconnect.phpt      |  52 ++++
+ 11 files changed, 678 insertions(+), 38 deletions(-)
+ create mode 100644 sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-script.phpt
+ create mode 100644 sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-startup.phpt
+ create mode 100644 sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-cache.phpt
+ create mode 100644 sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-header.phpt
+ create mode 100644 sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-late-body.phpt
+ create mode 100644 sapi/apache2handler/tests/include-ssi-virtual.phpt
+ create mode 100644 sapi/apache2handler/tests/internal-filter-names.phpt
+ create mode 100644 sapi/apache2handler/tests/virtual-client-disconnect.phpt
+
+diff --git a/sapi/apache2handler/php_apache.h b/sapi/apache2handler/php_apache.h
+index 19c10e23ce9..2d35f36aeed 100644
+--- a/sapi/apache2handler/php_apache.h
++++ b/sapi/apache2handler/php_apache.h
+@@ -43,12 +43,26 @@ typedef struct php_struct {
+ 	apr_bucket_brigade *brigade;
+ 	/* stat structure of the current file */
+ 	zend_stat_t finfo;
+-	/* Whether or not we've processed PHP in the output filters yet. */
+-	int request_processed;
+ 	/* final content type */
+ 	char *content_type;
++	/* Defer Apache errors until request shutdown. */
++	struct ap_filter_t *request_error_filter;
++	struct ap_filter_t *response_filter;
++	int request_error;
++	bool response_started;
++	bool response_finished;
++	request_rec *request;
++	request_rec *deferred_request;
++	const char *deferred_handler;
++	struct ap_filter_t *deferred_filter;
++	int deferred_keepalive;
+ } php_struct;
+ 
++static inline bool php_apache_request_interrupted(php_struct *ctx)
++{
++	return ctx->request_error || ctx->deferred_request || ctx->response_finished;
++}
++
+ void *merge_php_config(apr_pool_t *p, void *base_conf, void *new_conf);
+ void *create_php_config(apr_pool_t *p, char *dummy);
+ char *get_php_config(void *conf, char *name, size_t name_len);
+diff --git a/sapi/apache2handler/php_functions.c b/sapi/apache2handler/php_functions.c
+index c0478c99b72..a7f835e4829 100644
+--- a/sapi/apache2handler/php_functions.c
++++ b/sapi/apache2handler/php_functions.c
+@@ -17,6 +17,7 @@
+ #define ZEND_INCLUDE_FULL_WINDOWS_HEADERS
+ 
+ #include "php.h"
++#include "php_main.h"
+ #ifdef strcasecmp
+ # undef strcasecmp
+ #endif
+@@ -76,10 +77,15 @@ PHP_FUNCTION(virtual)
+ 	char *filename;
+ 	size_t filename_len;
+ 	request_rec *rr;
++	php_struct *ctx = SG(server_context);
++	int flush_status = 0;
+ 
+ 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "p", &filename, &filename_len) == FAILURE) {
+ 		RETURN_THROWS();
+ 	}
++	if (php_apache_request_interrupted(ctx)) {
++		RETURN_FALSE;
++	}
+ 
+ 	if (!(rr = php_apache_lookup_uri(filename))) {
+ 		php_error_docref(NULL, E_WARNING, "Unable to include '%s' - URI lookup failed", filename);
+@@ -98,7 +104,24 @@ PHP_FUNCTION(virtual)
+ 
+ 	/* Ensure that the ap_r* layer for the main request is flushed, to
+ 	 * work around http://issues.apache.org/bugzilla/show_bug.cgi?id=17629 */
+-	ap_rflush(rr->main);
++	if (!php_apache_request_interrupted(ctx)) {
++		flush_status = ap_rflush(rr->main);
++	}
++	if (php_apache_request_interrupted(ctx)) {
++		ap_destroy_sub_req(rr);
++		if (flush_status < 0) {
++			php_handle_aborted_connection();
++		}
++		RETURN_FALSE;
++	}
++	if (flush_status < 0) {
++		if (!PG(ignore_user_abort)) {
++			ap_destroy_sub_req(rr);
++			php_handle_aborted_connection();
++			RETURN_FALSE;
++		}
++		php_handle_aborted_connection();
++	}
+ 
+ 	if (ap_run_sub_req(rr)) {
+ 		php_error_docref(NULL, E_WARNING, "Unable to include '%s' - request execution failed", filename);
+diff --git a/sapi/apache2handler/sapi_apache2.c b/sapi/apache2handler/sapi_apache2.c
+index 959348484c5..d5873ec5dae 100644
+--- a/sapi/apache2handler/sapi_apache2.c
++++ b/sapi/apache2handler/sapi_apache2.c
+@@ -61,6 +61,14 @@
+ #define PHP_SOURCE_MAGIC_TYPE "application/x-httpd-php-source"
+ #define PHP_SCRIPT "php-script"
+ 
++static ap_filter_rec_t *php_request_error_filter_handle;
++static ap_filter_rec_t *php_response_filter_handle;
++static ap_filter_rec_t *php_deferred_request_filter_handle;
++/* SG(server_context) does not track the full request lifetime. */
++ZEND_TLS php_struct *php_apache_active_request;
++
++enum { PHP_APACHE_STARTING, PHP_APACHE_RUNNING };
++
+ /* A way to specify the location of the php.ini dir in an apache directive */
+ char *apache2_php_ini_path_override = NULL;
+ #if defined(PHP_WIN32) && defined(ZTS)
+@@ -76,6 +84,9 @@ php_apache_sapi_ub_write(const char *str, size_t str_length)
+ 	ctx = SG(server_context);
+ 	r = ctx->r;
+ 
++	if (php_apache_request_interrupted(ctx)) {
++		return str_length;
++	}
+ 	if (ap_rwrite(str, str_length, r) < 0) {
+ 		php_handle_aborted_connection();
+ 	}
+@@ -91,6 +102,10 @@ php_apache_sapi_header_handler(sapi_header_struct *sapi_header, sapi_header_op_e
+ 
+ 	ctx = SG(server_context);
+ 
++	if (php_apache_request_interrupted(ctx)) {
++		return 0;
++	}
++
+ 	switch (op) {
+ 		case SAPI_HEADER_DELETE:
+ 			apr_table_unset(ctx->r->headers_out, sapi_header->header);
+@@ -151,6 +166,14 @@ php_apache_sapi_send_headers(sapi_headers_struct *sapi_headers)
+ 	php_struct *ctx = SG(server_context);
+ 	const char *sline = SG(sapi_headers).http_status_line;
+ 
++	if (php_apache_request_interrupted(ctx)) {
++		if (ctx->content_type) {
++			efree(ctx->content_type);
++			ctx->content_type = NULL;
++		}
++		return SAPI_HEADER_SENT_SUCCESSFULLY;
++	}
++
+ 	ctx->r->status = SG(sapi_headers).http_response_code;
+ 
+ 	/* httpd requires that r->status_line is set to the first digit of
+@@ -212,6 +235,52 @@ php_apache_sapi_read_post(char *buf, size_t count_bytes)
+ 	return tlen;
+ }
+ 
++static apr_status_t php_apache_request_error_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++	apr_bucket *bucket;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++		return ap_pass_brigade(f->next, brigade);
++	}
++	if (php_apache_request_interrupted(ctx)) {
++		/* Discard output from the failed request. */
++		apr_brigade_cleanup(brigade);
++		return APR_SUCCESS;
++	}
++
++	for (bucket = APR_BRIGADE_FIRST(brigade);
++			bucket != APR_BRIGADE_SENTINEL(brigade);
++			bucket = APR_BUCKET_NEXT(bucket)) {
++		if (AP_BUCKET_IS_ERROR(bucket) && !ctx->response_started) {
++			/* Defer Apache error handling. */
++			ctx->request_error = ((ap_bucket_error *) bucket->data)->status;
++			apr_brigade_cleanup(brigade);
++			return AP_FILTER_ERROR;
++		}
++		if (APR_BUCKET_IS_EOS(bucket) && !f->r->main) {
++			/* Apache ended the response of the main request, discard later output. */
++			ctx->response_finished = true;
++			break;
++		}
++	}
++
++	return ap_pass_brigade(f->next, brigade);
++}
++
++static apr_status_t php_apache_response_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++	} else if (!APR_BRIGADE_EMPTY(brigade)) {
++		ctx->response_started = true;
++	}
++	return ap_pass_brigade(f->next, brigade);
++}
++
+ static zend_stat_t*
+ php_apache_sapi_get_stat(void)
+ {
+@@ -292,9 +361,7 @@ php_apache_sapi_flush(void *server_context)
+ 
+ 	ctx = server_context;
+ 
+-	/* If we haven't registered a server_context yet,
+-	 * then don't bother flushing. */
+-	if (!server_context) {
++	if (!ctx || php_apache_request_interrupted(ctx)) {
+ 		return;
+ 	}
+ 
+@@ -573,6 +640,74 @@ typedef struct {
+ 	}
+ }
+ 
++static apr_status_t php_deferred_request_filter(ap_filter_t *f, apr_bucket_brigade *brigade)
++{
++	php_struct *ctx = f->ctx;
++	apr_bucket *bucket;
++
++	if (!ctx) {
++		ap_remove_output_filter(f);
++		return ap_pass_brigade(f->next, brigade);
++	}
++	for (bucket = APR_BRIGADE_FIRST(brigade);
++			bucket != APR_BRIGADE_SENTINEL(brigade);
++			bucket = APR_BUCKET_NEXT(bucket)) {
++		if (AP_BUCKET_IS_ERROR(bucket)) {
++			/* A failed body read must keep the connection closed. */
++			ctx->deferred_keepalive = AP_CONN_CLOSE;
++			break;
++		}
++	}
++	apr_brigade_cleanup(brigade);
++	return APR_SUCCESS;
++}
++
++static bool php_apache_is_php_handler(request_rec *r)
++{
++	return r->handler && (!strcmp(r->handler, PHP_MAGIC_TYPE)
++		|| !strcmp(r->handler, PHP_SOURCE_MAGIC_TYPE) || !strcmp(r->handler, PHP_SCRIPT));
++}
++
++/* Subrequests of the active request are includes, even through SSI or internal redirects. */
++static bool php_apache_is_include(request_rec *r, php_struct *ctx)
++{
++	request_rec *main;
++
++	if (strcmp(r->protocol, "INCLUDED")) {
++		return false;
++	}
++	for (main = r->main; main; main = main->main) {
++		if (main == ctx->r || main == ctx->request) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static int php_apache_defer_request(request_rec *r, php_struct *ctx)
++{
++	ap_filter_t *filter;
++
++	if (r->pool != ctx->request->pool || !r->prev) {
++		ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r,
++			"Nested PHP request cannot run inside the active PHP request");
++		return HTTP_INTERNAL_SERVER_ERROR;
++	}
++	/* Input errors follow the latest internal redirect. */
++	filter = ap_add_output_filter_handle(
++		php_deferred_request_filter_handle, ctx, r, r->connection);
++	if (!ctx->deferred_request) {
++		ctx->deferred_request = r;
++		ctx->deferred_handler = r->handler;
++		ctx->deferred_filter = filter;
++		ctx->deferred_keepalive = r->connection->keepalive;
++	}
++	/* Apache must not finalize this response or discard the request body yet. */
++	r->connection->keepalive = AP_CONN_CLOSE;
++	r->eos_sent = 1;
++	return DONE;
++}
++
+ static int php_handler(request_rec *r)
+ {
+ 	php_struct * volatile ctx;
+@@ -593,10 +728,22 @@ static int php_handler(request_rec *r)
+ 
+ 	conf = ap_get_module_config(r->per_dir_config, &php_module);
+ 
+-	/* apply_config() needs r in some cases, so allocate server_context early */
+-	ctx = SG(server_context);
+-	if (ctx == NULL || (ctx && ctx->request_processed && !strcmp(r->protocol, "INCLUDED"))) {
+-normal:
++	ctx = php_apache_active_request;
++	if (ctx) {
++		if (!php_apache_is_php_handler(r)
++				&& (!r->handler || strcmp(r->handler, "text/html")
++					|| !(r->finfo.protection & APR_UEXECUTE))) {
++			return DECLINED;
++		}
++		if (php_apache_request_interrupted(ctx)
++				|| ctx->state == PHP_APACHE_STARTING || !EG(active)
++				|| !php_apache_is_include(r, ctx)) {
++			return php_apache_defer_request(r, ctx);
++		}
++	}
++
++	/* apply_config() needs r in some cases. */
++	if (ctx == NULL) {
+ 		ctx = SG(server_context) = apr_pcalloc(r->pool, sizeof(*ctx));
+ 		/* register a cleanup so we clear out the SG(server_context)
+ 		 * after each request. Note: We pass in the pointer to the
+@@ -604,6 +751,7 @@ normal:
+ 		 */
+ 		apr_pool_cleanup_register(r->pool, (void *)&SG(server_context), php_server_context_cleanup, apr_pool_cleanup_null);
+ 		ctx->r = r;
++		ctx->request = r;
+ 		ctx = NULL; /* May look weird to null it here, but it is to catch the right case in the first_try later on */
+ 	} else {
+ 		parent_req = ctx->r;
+@@ -611,9 +759,9 @@ normal:
+ 	}
+ 	apply_config(conf);
+ 
+-	if (strcmp(r->handler, PHP_MAGIC_TYPE) && strcmp(r->handler, PHP_SOURCE_MAGIC_TYPE) && strcmp(r->handler, PHP_SCRIPT)) {
++	if (!php_apache_is_php_handler(r)) {
+ 		/* Check for xbithack in this case. */
+-		if (!AP2(xbithack) || strcmp(r->handler, "text/html") || !(r->finfo.protection & APR_UEXECUTE)) {
++		if (!AP2(xbithack) || !r->handler || strcmp(r->handler, "text/html") || !(r->finfo.protection & APR_UEXECUTE)) {
+ 			PHPAP_INI_OFF;
+ 			return DECLINED;
+ 		}
+@@ -654,39 +802,33 @@ normal:
+ 		ap_add_cgi_vars(r);
+ 	}
+ 
+-zend_first_try {
++if (ctx == NULL) {
++	EG(bailout) = NULL;
++}
++zend_try {
+ 
+ 	if (ctx == NULL) {
++		request_rec *response = r;
++
++		while (response->main) {
++			response = response->main;
++		}
+ 		brigade = apr_brigade_create(r->pool, r->connection->bucket_alloc);
+ 		ctx = SG(server_context);
+ 		ctx->brigade = brigade;
+-
+-		if (php_apache_request_ctor(r, ctx)!=SUCCESS) {
++		ctx->response_started = response->sent_bodyct || response->eos_sent;
++		ctx->response_filter = ap_add_output_filter_handle(
++			php_response_filter_handle, ctx, response, response->connection);
++		ctx->request_error_filter = ap_add_output_filter_handle(
++			php_request_error_filter_handle, ctx, r, r->connection);
++
++		php_apache_active_request = ctx;
++		if (php_apache_request_ctor(r, ctx) != SUCCESS
++				|| php_apache_request_interrupted(ctx)) {
+ 			zend_bailout();
+ 		}
++		ctx->state = PHP_APACHE_RUNNING;
+ 	} else {
+-		if (!parent_req) {
+-			parent_req = ctx->r;
+-		}
+-		if (parent_req && parent_req->handler &&
+-				strcmp(parent_req->handler, PHP_MAGIC_TYPE) &&
+-				strcmp(parent_req->handler, PHP_SOURCE_MAGIC_TYPE) &&
+-				strcmp(parent_req->handler, PHP_SCRIPT)) {
+-			if (php_apache_request_ctor(r, ctx)!=SUCCESS) {
+-				zend_bailout();
+-			}
+-		}
+-
+-		/*
+-		 * check if coming due to ErrorDocument
+-		 * We make a special exception of 413 (Invalid POST request) as the invalidity of the request occurs
+-		 * during processing of the request by PHP during POST processing. Therefore we need to re-use the exiting
+-		 * PHP instance to handle the request rather then creating a new one.
+-		*/
+-		if (parent_req && parent_req->status != HTTP_OK && parent_req->status != 413 && strcmp(r->protocol, "INCLUDED")) {
+-			parent_req = NULL;
+-			goto normal;
+-		}
+ 		ctx->r = r;
+ 		brigade = ctx->brigade;
+ 	}
+@@ -721,8 +863,43 @@ zend_first_try {
+ 
+ 	if (!parent_req) {
+ 		php_apache_request_dtor(r);
+-		ctx->request_processed = 1;
++		php_apache_active_request = NULL;
++		ap_remove_output_filter(ctx->request_error_filter);
++		ap_remove_output_filter(ctx->response_filter);
+ 		apr_brigade_cleanup(brigade);
++		if (ctx->deferred_request) {
++			request_rec *deferred = ctx->deferred_request;
++			request_rec *prev;
++			const char *handler = deferred->handler;
++			int status;
++
++			ap_remove_output_filter(ctx->deferred_filter);
++			deferred->connection->keepalive = ctx->deferred_keepalive;
++			for (prev = deferred; prev; prev = prev->prev) {
++				prev->eos_sent = 0;
++			}
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			/* Its filters were already inserted and initialized. */
++			deferred->handler = ctx->deferred_handler;
++			status = ap_run_handler(deferred);
++			deferred->handler = handler;
++			/* ap_die() finalizes the request for OK only since Apache 2.4.16. */
++			if (status == OK || status == DONE) {
++				ap_finalize_request_protocol(deferred);
++			} else {
++				ap_die(status == DECLINED ? HTTP_INTERNAL_SERVER_ERROR : status, deferred);
++			}
++			return DONE;
++		}
++		if (ctx->request_error) {
++			/* Run Apache error handling after PHP shutdown. */
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			return ctx->request_error;
++		}
++		if (ctx->response_finished) {
++			apr_pool_cleanup_run(r->pool, (void *)&SG(server_context), php_server_context_cleanup);
++			return OK;
++		}
+ 		bucket = apr_bucket_eos_create(r->connection->bucket_alloc);
+ 		APR_BRIGADE_INSERT_TAIL(brigade, bucket);
+ 
+@@ -755,6 +932,12 @@ static void php_apache_signal_init(apr_pool_t *pchild, server_rec *s)
+ 
+ void php_ap2_register_hook(apr_pool_t *p)
+ {
++	php_response_filter_handle = ap_register_output_filter(
++		"PHP_RESPONSE", php_apache_response_filter, NULL, AP_FTYPE_PROTOCOL + 1);
++	php_deferred_request_filter_handle = ap_register_output_filter(
++		"PHP_DEFERRED_REQUEST", php_deferred_request_filter, NULL, AP_FTYPE_RESOURCE - 1);
++	php_request_error_filter_handle = ap_register_output_filter(
++		"PHP_REQUEST_ERROR", php_apache_request_error_filter, NULL, AP_FTYPE_RESOURCE - 1);
+ 	ap_hook_pre_config(php_pre_config, NULL, NULL, APR_HOOK_MIDDLE);
+ 	ap_hook_post_config(php_apache_server_startup, NULL, NULL, APR_HOOK_MIDDLE);
+ 	ap_hook_handler(php_handler, NULL, NULL, APR_HOOK_MIDDLE);
+diff --git a/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-script.phpt b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-script.phpt
+new file mode 100644
+index 00000000000..df417a7e7c2
+--- /dev/null
++++ b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-script.phpt
+@@ -0,0 +1,53 @@
++--TEST--
++Apache: GHSA-6mvj-rw88-vq2q - ErrorDocument for request body error in the script
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++
++require_once "tester.inc";
++
++$cfg = <<<EOT
++LimitRequestBody 8
++ErrorDocument 400 /error.php
++ErrorDocument 413 /error.php
++php_admin_flag enable_post_data_reading Off
++EOT;
++
++$code = [
++    'index.php' => <<<EOT
++    <?php
++    var_dump(file_get_contents('php://input'));
++    echo "after\n";
++    EOT,
++    'error.php' => <<<EOT
++    <?php
++    echo "Error \$_SERVER[REDIRECT_STATUS]\n";
++    EOT,
++];
++
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request(headers: ['Transfer-Encoding' => 'chunked'], body: "4\r\ntest\r\ninvalid\r\n")
++    ->expectStatus(400)
++    ->expectBody('Error 400');
++$tester->request(body: 'too long body')
++    ->expectStatus(413)
++    ->expectBody('Error 413');
++$tester->request(body: 'test')
++    ->expectStatus(200)
++    ->expectBody(['string(4) "test"', 'after']);
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php
++require_once "tester.inc";
++Apache2Handler\Tester::clean();
++?>
+diff --git a/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-startup.phpt b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-startup.phpt
+new file mode 100644
+index 00000000000..4fa4401a4c4
+--- /dev/null
++++ b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-body-startup.phpt
+@@ -0,0 +1,51 @@
++--TEST--
++Apache: GHSA-6mvj-rw88-vq2q - ErrorDocument for request body error on request startup
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++
++require_once "tester.inc";
++
++$cfg = <<<EOT
++ErrorDocument 400 /error.php
++EOT;
++
++$code = [
++    'index.php' => <<<EOT
++    <?php
++    echo "Test\n";
++    EOT,
++    'error.php' => <<<EOT
++    <?php
++    echo "Error \$_SERVER[REDIRECT_STATUS]\n";
++    EOT,
++];
++
++$multipart = "--boundary\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nvalue";
++
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request(
++    headers: ['Content-Type' => 'application/x-www-form-urlencoded', 'Transfer-Encoding' => 'chunked'],
++    body: "invalid\r\n"
++)->expectStatus(400)->expectBody('Error 400');
++$tester->request(
++    headers: ['Content-Type' => 'multipart/form-data; boundary=boundary', 'Transfer-Encoding' => 'chunked'],
++    body: dechex(strlen($multipart)) . "\r\n$multipart\r\ninvalid\r\n"
++)->expectStatus(400)->expectBody('Error 400');
++$tester->request()->expectStatus(200)->expectBody('Test');
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php
++require_once "tester.inc";
++Apache2Handler\Tester::clean();
++?>
+diff --git a/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-cache.phpt b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-cache.phpt
+new file mode 100644
+index 00000000000..701eda6bed2
+--- /dev/null
++++ b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-cache.phpt
+@@ -0,0 +1,72 @@
++--TEST--
++Apache: GHSA-6mvj-rw88-vq2q - Internal redirect of mod_cache
++--SKIPIF--
++<?php
++include "skipif.inc";
++Apache2Handler\Tester::skipIfModuleNotAvailable('cache', 'cache_disk');
++?>
++--FILE--
++<?php
++
++require_once "tester.inc";
++
++$cfg = <<<EOT
++{{LOAD:cache}}
++{{LOAD:cache_disk}}
++CacheRoot "{{DIR:cache}}"
++CacheEnable disk /index.php
++LimitRequestBody 16
++LogLevel cache:info
++EOT;
++
++$code = [
++    'index.php' => <<<EOT
++    <?php
++    if (isset(\$_SERVER['HTTP_IF_NONE_MATCH'])) {
++        http_response_code(304);
++        header('Cache-Control: no-store');
++        flush();
++        file_get_contents('php://input');
++        exit;
++    }
++    header('ETag: "test"');
++    header('Cache-Control: max-age=0');
++    echo "fresh\n";
++    EOT,
++    'pipelined.php' => <<<EOT
++    <?php
++    echo "pipelined\n";
++    EOT,
++];
++
++$pipelined = "GET /pipelined.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
++
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request()->expectStatus(200)->expectBody('fresh');
++// The uncacheable 304 response is retried while the script is still running.
++$responses = $tester->rawRequest("GET /index.php HTTP/1.1\r\nHost: localhost\r\n\r\n" . $pipelined, 2);
++$tester->expectLogPattern('/AH02473/');
++$responses[0]->expectStatus(200)->expectBody('fresh');
++$responses[1]->expectStatus(200)->expectBody('pipelined');
++// The request body that failed to be read must not be used as another request.
++$responses = $tester->rawRequest(
++    "GET /index.php HTTP/1.1\r\nHost: localhost\r\nContent-Length: " . strlen($pipelined) . "\r\n\r\n" . $pipelined,
++    1
++);
++$tester->expectLogPattern('/AH02473/');
++$responses[0]->expectStatus(200)->expectHeader('Connection', 'close')->expectBody('fresh');
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php
++require_once "tester.inc";
++Apache2Handler\Tester::clean();
++?>
+diff --git a/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-header.phpt b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-header.phpt
+new file mode 100644
+index 00000000000..e6a695b0a57
+--- /dev/null
++++ b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-header.phpt
+@@ -0,0 +1,45 @@
++--TEST--
++Apache: GHSA-6mvj-rw88-vq2q - ErrorDocument for rejected response header
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++
++require_once "tester.inc";
++
++$cfg = <<<EOT
++ErrorDocument 500 /error.php
++EOT;
++
++$code = [
++    'index.php' => <<<EOT
++    <?php
++    header('X-Test: ' . chr(1));
++    echo "before\n";
++    flush();
++    echo "after\n";
++    EOT,
++    'error.php' => <<<EOT
++    <?php
++    echo "Error \$_SERVER[REDIRECT_STATUS]\n";
++    EOT,
++];
++
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request()->expectStatus(500)->expectBody('Error 500');
++$tester->request(uri: '/error.php')->expectStatus(200);
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php
++require_once "tester.inc";
++Apache2Handler\Tester::clean();
++?>
+diff --git a/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-late-body.phpt b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-late-body.phpt
+new file mode 100644
+index 00000000000..f3a8382f65f
+--- /dev/null
++++ b/sapi/apache2handler/tests/ghsa-6mvj-rw88-vq2q-late-body.phpt
+@@ -0,0 +1,47 @@
++--TEST--
++Apache: body errors after a response starts must not start another response
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++require_once "tester.inc";
++$cfg = <<<'EOT'
++php_admin_flag enable_post_data_reading Off
++LimitRequestBody 16
++ErrorDocument 400 /error.php
++ErrorDocument 413 /error.php
++EOT;
++$code = [
++    'index.php' => <<<'EOT'
++    <?php
++    ignore_user_abort(true);
++    http_response_code((int) $_GET['status']);
++    flush();
++    file_get_contents('php://input');
++    echo 'late-output';
++    EOT,
++    'error.php' => '<?php file_put_contents(__DIR__ . "/error-ran", "yes"); echo "error";',
++];
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++foreach ([200, 204, 304] as $status) {
++    foreach (["Transfer-Encoding: chunked\r\n\r\nZZZZ\r\n", "Content-Length: 17\r\n\r\n" . str_repeat('x', 17)] as $body) {
++        $responses = $tester->rawRequest("POST /index.php?status=$status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" . $body, 1);
++        $responses[0]->expectStatus($status)->expectEmptyBody();
++    }
++}
++$responses = $tester->rawRequest("HEAD /index.php?status=200 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n", 1, noBody: true);
++$responses[0]->expectStatus(200)->expectEmptyBody();
++if (file_exists($tester->getDocRoot() . '/error-ran')) {
++    $tester->error('ErrorDocument ran after the response started');
++}
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php require_once "tester.inc"; Apache2Handler\Tester::clean(); ?>
+diff --git a/sapi/apache2handler/tests/include-ssi-virtual.phpt b/sapi/apache2handler/tests/include-ssi-virtual.phpt
+new file mode 100644
+index 00000000000..1b30e2ef4e1
+--- /dev/null
++++ b/sapi/apache2handler/tests/include-ssi-virtual.phpt
+@@ -0,0 +1,69 @@
++--TEST--
++Apache: virtual() in a PHP script included by SSI
++--SKIPIF--
++<?php
++include "skipif.inc";
++Apache2Handler\Tester::skipIfModuleNotAvailable('include');
++?>
++--FILE--
++<?php
++
++require_once "tester.inc";
++
++$cfg = <<<EOT
++{{LOAD:include}}
++<Directory "{{DOCROOT}}">
++    Options +Includes
++</Directory>
++<Files "page.shtml">
++    SetOutputFilter INCLUDES
++</Files>
++EOT;
++
++$code = [
++    'page.shtml' => <<<EOT
++    page
++    <!--#include virtual="/included.php" -->
++    end
++    EOT . "\n",
++    'included.php' => <<<EOT
++    <?php
++    echo "before\n";
++    virtual('/static.txt');
++    echo "between\n";
++    virtual('/child.php');
++    echo "after\n";
++    EOT,
++    'child.php' => <<<EOT
++    <?php
++    echo "child\n";
++    EOT,
++    'static.txt' => "static\n",
++];
++
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request(uri: '/page.shtml')->expectBody([
++    'page',
++    'before',
++    'static',
++    'between',
++    'child',
++    'after',
++    '',
++    'end',
++]);
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php
++require_once "tester.inc";
++Apache2Handler\Tester::clean();
++?>
+diff --git a/sapi/apache2handler/tests/internal-filter-names.phpt b/sapi/apache2handler/tests/internal-filter-names.phpt
+new file mode 100644
+index 00000000000..65a2bd298b2
+--- /dev/null
++++ b/sapi/apache2handler/tests/internal-filter-names.phpt
+@@ -0,0 +1,31 @@
++--TEST--
++Apache: internal PHP filters configured by name are harmless
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++require_once "tester.inc";
++$cfg = <<<'EOT'
++<Directory "{{DOCROOT}}">
++    AllowOverride FileInfo
++</Directory>
++EOT;
++$code = [
++    '.htaccess' => "SetOutputFilter PHP_REQUEST_ERROR;PHP_DEFERRED_REQUEST;PHP_RESPONSE\n",
++    'static.txt' => 'static',
++    'index.php' => '<?php echo "php";',
++];
++$tester = new Apache2Handler\Tester($cfg, $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$tester->request(uri: '/static.txt')->expectStatus(200)->expectBody('static');
++$tester->request()->expectStatus(200)->expectBody('php');
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php require_once "tester.inc"; Apache2Handler\Tester::clean(); ?>
+diff --git a/sapi/apache2handler/tests/virtual-client-disconnect.phpt b/sapi/apache2handler/tests/virtual-client-disconnect.phpt
+new file mode 100644
+index 00000000000..cea82e4f89a
+--- /dev/null
++++ b/sapi/apache2handler/tests/virtual-client-disconnect.phpt
+@@ -0,0 +1,52 @@
++--TEST--
++Apache: virtual() still runs after an ignored client disconnect
++--EXTENSIONS--
++sockets
++--SKIPIF--
++<?php include "skipif.inc"; ?>
++--FILE--
++<?php
++require_once "tester.inc";
++$code = [
++    'index.php' => <<<'EOT'
++    <?php
++    ignore_user_abort(true);
++    echo str_repeat('A', 65536);
++    flush();
++    usleep(300000);
++    for ($i = 0; $i < 32; $i++) {
++        echo str_repeat('B', 65536);
++        flush();
++    }
++    $result = virtual('/child.php');
++    file_put_contents(__DIR__ . '/result', json_encode([$result, connection_aborted()]));
++    EOT,
++    'child.php' => '<?php file_put_contents(__DIR__ . "/child-ran", "yes");',
++];
++$tester = new Apache2Handler\Tester('', $code);
++$tester->start();
++$tester->expectLogStartNotices();
++$stream = stream_socket_client('tcp://' . $tester->getAddr());
++$socket = socket_import_stream($stream);
++fwrite($stream, "GET /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
++fread($stream, 128);
++socket_set_option($socket, SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0]);
++fclose($stream);
++$result = $tester->getDocRoot() . '/result';
++for ($i = 0; $i < 100 && !file_exists($result); $i++) {
++    usleep(50000);
++    clearstatcache();
++}
++if (!file_exists($result) || file_get_contents($result) !== '[true,1]'
++        || !file_exists($tester->getDocRoot() . '/child-ran')) {
++    $tester->error('virtual() did not run after the ignored disconnect');
++}
++$tester->terminate();
++$tester->expectLogTerminatingNotices();
++$tester->close();
++?>
++Done
++--EXPECT--
++Done
++--CLEAN--
++<?php require_once "tester.inc"; Apache2Handler\Tester::clean(); ?>

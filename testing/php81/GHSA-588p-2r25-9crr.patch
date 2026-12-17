@@ -1,0 +1,322 @@
+From 71a2243a432bb2a8eff8486271bb8baf7a11f290 Mon Sep 17 00:00:00 2001
+From: Kamil Tekiela <tekiela246@gmail.com>
+Date: Fri, 6 Nov 2026 13:42:11 +0000
+Subject: [PATCH 16/16] Fix GHSA-588p-2r25-9crr: Heap over-reads in mysqlnd
+ packet parsers
+
+A server could make mysqlnd read past the end of a packet:
+
+* The greeting parser copied the 12-byte second scramble part when
+  only 1 byte of the packet was left.
+* The field parser checked for 12 bytes after org_name, but the length
+  byte and the fixed-length fields are 13 bytes. It then decoded the
+  "default" length past the packet.
+* _mysqlnd_pestrndup() read ptr[length] before it checked the length,
+  so it read 1 byte past an OK packet message at the end of a packet.
+
+When the packet ends at the end of the command buffer, these reads go
+past the buffer allocation.
+
+(cherry picked from commit b7fee457cb1d1faa5eaf301f0ba3120ac010ebdb)
+---
+ ext/mysqli/tests/fake_server.inc              | 64 +++++++++++++++++++
+ ...8p-2r25-9crr-greet-scramble-over-read.phpt | 35 ++++++++++
+ ...8p-2r25-9crr-ok-message-at-packet-end.phpt | 34 ++++++++++
+ ...9crr-rset-field-fixed-block-over-read.phpt | 38 +++++++++++
+ ...p-2r25-9crr-rset-field-no-fixed-block.phpt | 38 +++++++++++
+ ext/mysqlnd/mysqlnd_alloc.c                   |  4 +-
+ ext/mysqlnd/mysqlnd_wireprotocol.c            |  5 +-
+ 7 files changed, 216 insertions(+), 2 deletions(-)
+ create mode 100644 ext/mysqli/tests/ghsa-588p-2r25-9crr-greet-scramble-over-read.phpt
+ create mode 100644 ext/mysqli/tests/ghsa-588p-2r25-9crr-ok-message-at-packet-end.phpt
+ create mode 100644 ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-fixed-block-over-read.phpt
+ create mode 100644 ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-no-fixed-block.phpt
+
+diff --git a/ext/mysqli/tests/fake_server.inc b/ext/mysqli/tests/fake_server.inc
+index ff49ae89606..4ee66fec07b 100644
+--- a/ext/mysqli/tests/fake_server.inc
++++ b/ext/mysqli/tests/fake_server.inc
+@@ -1402,6 +1402,70 @@ function my_mysqli_test_stmt_response_field_len_premature(my_mysqli_fake_server_
+ 	$conn->read(65536);
+ }
+ 
++/* A packet with a header for the payload. Used for packets that are too big to log. */
++function my_mysqli_raw_packet(string $payload, int $packet_number): string
++{
++    return substr(pack('V', strlen($payload)), 0, 3) . chr($packet_number) . $payload;
++}
++
++function my_mysqli_test_greet_scramble_over_read(my_mysqli_fake_server_conn $conn): void
++{
++    // 2048 bytes (the greeting buffer size): only 1 byte is left for the 12 bytes of the second scramble part
++    $payload = "\x0a" . str_repeat('x', 2014) . "\0"
++        . "\x03\x00\x00\x00" . "ABCDEFGH" . "\x00" . "\x00\x82" . "\x08" . "\x02\x00" . str_repeat("\0", 13)
++        . "Z";
++    fprintf(STDERR, "[*] Sending - Malicious Greeting [scramble past the packet]: %d bytes\n", strlen($payload));
++    $conn->send(my_mysqli_raw_packet($payload, 0));
++    $conn->read();
++}
++
++function my_mysqli_test_rset_field_fixed_block_over_read(my_mysqli_fake_server_conn $conn): void
++{
++    // 4096 bytes: the fixed-length block after org_name is 1 byte short
++    $name = str_repeat('n', 4069);
++    $field = "\x03def" . "\x01d" . "\x01t" . "\x01t" . "\xfc" . pack('v', strlen($name)) . $name . "\x01n"
++        . "\x0c" . "\x3f\x00" . "\x0b\x00\x00\x00" . "\x03" . "\x03\x50" . "\x00" . "\x00";
++
++    $conn->send_server_greetings();
++    $conn->read();
++    $conn->send_server_ok();
++    $conn->read();
++    fprintf(STDERR, "[*] Sending - Malicious Tabular Response [field metadata past the packet]: %d bytes\n", strlen($field));
++    $conn->send(my_mysqli_raw_packet("\x01", 1) . my_mysqli_raw_packet($field, 2)
++        . my_mysqli_raw_packet("\xfe\x00\x00\x22\x00", 3));
++    $conn->read();
++}
++
++function my_mysqli_test_rset_field_no_fixed_block(my_mysqli_fake_server_conn $conn): void
++{
++    // 4096 bytes: the six strings fill the packet, there is nothing left for the length byte
++    $catalog = str_repeat('c', 4088);
++    $field = "\xfc" . pack('v', strlen($catalog)) . $catalog . "\x00\x00\x00\x00\x00";
++
++    $conn->send_server_greetings();
++    $conn->read();
++    $conn->send_server_ok();
++    $conn->read();
++    fprintf(STDERR, "[*] Sending - Malicious Tabular Response [field length byte past the packet]: %d bytes\n", strlen($field));
++    $conn->send(my_mysqli_raw_packet("\x01", 1) . my_mysqli_raw_packet($field, 2)
++        . my_mysqli_raw_packet("\xfe\x00\x00\x22\x00", 3));
++    $conn->read();
++}
++
++function my_mysqli_test_ok_message_at_packet_end(my_mysqli_fake_server_conn $conn): void
++{
++    // 4096 bytes: the message ends at the last byte of the packet, without a NUL byte
++    $payload = "\x00\x00\x00\x02\x00\x00\x00" . "\xfc" . pack('v', 4086) . str_repeat('i', 4086);
++
++    $conn->send_server_greetings();
++    $conn->read();
++    $conn->send_server_ok();
++    $conn->read();
++    fprintf(STDERR, "[*] Sending - OK [message at the packet end]: %d bytes\n", strlen($payload));
++    $conn->send(my_mysqli_raw_packet($payload, 1));
++    $conn->read();
++}
++
+ function run_fake_server(string $test_function, int|string $port = 0): void
+ {
+     $host = '127.0.0.1';
+diff --git a/ext/mysqli/tests/ghsa-588p-2r25-9crr-greet-scramble-over-read.phpt b/ext/mysqli/tests/ghsa-588p-2r25-9crr-greet-scramble-over-read.phpt
+new file mode 100644
+index 00000000000..b13d6e69573
+--- /dev/null
++++ b/ext/mysqli/tests/ghsa-588p-2r25-9crr-greet-scramble-over-read.phpt
+@@ -0,0 +1,35 @@
++--TEST--
++GHSA-588p-2r25-9crr (Heap over-reads in mysqlnd packet parsers - greet packet second scramble part over-read)
++--EXTENSIONS--
++mysqli
++--INI--
++mysqlnd.net_cmd_buffer_size=4096
++--FILE--
++<?php
++require_once 'fake_server.inc';
++
++$process = run_fake_server_in_background('greet_scramble_over_read');
++$process->wait();
++
++try {
++    $conn = new mysqli("127.0.0.1", "root", "", "", $process->getPort());
++} catch (mysqli_sql_exception $e) {
++    echo $e->getMessage(), PHP_EOL;
++}
++
++$process->terminate();
++
++print "done!";
++?>
++--EXPECTF--
++[*] Server started on 127.0.0.1:%d
++[*] Connection established
++[*] Sending - Malicious Greeting [scramble past the packet]: 2048 bytes
++
++Warning: mysqli::__construct(): Premature end of data (mysqlnd_wireprotocol.c:%d) in %s on line %d
++
++Warning: mysqli::__construct(): GREET packet shorter than expected in %s on line %d
++
++Warning: mysqli::__construct(): Error while reading greeting packet. PID=%d in %s on line %d
++Unknown error while trying to connect via tcp://127.0.0.1:%d
++done!
+diff --git a/ext/mysqli/tests/ghsa-588p-2r25-9crr-ok-message-at-packet-end.phpt b/ext/mysqli/tests/ghsa-588p-2r25-9crr-ok-message-at-packet-end.phpt
+new file mode 100644
+index 00000000000..b8f4aa7dcb0
+--- /dev/null
++++ b/ext/mysqli/tests/ghsa-588p-2r25-9crr-ok-message-at-packet-end.phpt
+@@ -0,0 +1,34 @@
++--TEST--
++GHSA-588p-2r25-9crr (Heap over-reads in mysqlnd packet parsers - ok packet message ending at the packet end)
++--EXTENSIONS--
++mysqli
++--INI--
++mysqlnd.net_cmd_buffer_size=4096
++--FILE--
++<?php
++require_once 'fake_server.inc';
++
++$process = run_fake_server_in_background('ok_message_at_packet_end');
++$process->wait();
++
++try {
++    $conn = new mysqli("127.0.0.1", "root", "", "", $process->getPort());
++    var_dump($conn->select_db("test"));
++} catch (mysqli_sql_exception $e) {
++    echo $e->getMessage(), PHP_EOL;
++}
++
++$process->terminate();
++
++print "done!";
++?>
++--EXPECTF--
++[*] Server started on 127.0.0.1:%d
++[*] Connection established
++[*] Sending - Server Greeting: 580000000a352e352e352d31302e352e31382d4d6172696144420003000000473e3f6047257c6700fef7080200ff81150000000000000f0000006c6b55463f49335f686c6431006d7973716c5f6e61746976655f70617373776f7264
++[*] Received: 6900000185a21a00000000c0080000000000000000000000000000000000000000000000726f6f7400006d7973716c5f6e61746976655f70617373776f7264002c0c5f636c69656e745f6e616d65076d7973716c6e640c5f7365727665725f686f7374093132372e302e302e31
++[*] Sending - Server OK: 0700000200000002000000
++[*] Received: 050000000274657374
++[*] Sending - OK [message at the packet end]: 4096 bytes
++bool(true)
++done!
+diff --git a/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-fixed-block-over-read.phpt b/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-fixed-block-over-read.phpt
+new file mode 100644
+index 00000000000..29f70c6d5d6
+--- /dev/null
++++ b/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-fixed-block-over-read.phpt
+@@ -0,0 +1,38 @@
++--TEST--
++GHSA-588p-2r25-9crr (Heap over-reads in mysqlnd packet parsers - rset field fixed block over-read)
++--EXTENSIONS--
++mysqli
++--INI--
++mysqlnd.net_cmd_buffer_size=4096
++--FILE--
++<?php
++require_once 'fake_server.inc';
++
++$process = run_fake_server_in_background('rset_field_fixed_block_over_read');
++$process->wait();
++
++try {
++    $conn = new mysqli("127.0.0.1", "root", "", "", $process->getPort());
++    var_dump($conn->query("SELECT 1"));
++} catch (mysqli_sql_exception $e) {
++    echo $e->getMessage(), PHP_EOL;
++}
++
++$process->terminate();
++
++print "done!";
++?>
++--EXPECTF--
++[*] Server started on 127.0.0.1:%d
++[*] Connection established
++[*] Sending - Server Greeting: 580000000a352e352e352d31302e352e31382d4d6172696144420003000000473e3f6047257c6700fef7080200ff81150000000000000f0000006c6b55463f49335f686c6431006d7973716c5f6e61746976655f70617373776f7264
++[*] Received: 6900000185a21a00000000c0080000000000000000000000000000000000000000000000726f6f7400006d7973716c5f6e61746976655f70617373776f7264002c0c5f636c69656e745f6e616d65076d7973716c6e640c5f7365727665725f686f7374093132372e302e302e31
++[*] Sending - Server OK: 0700000200000002000000
++[*] Received: 090000000353454c4543542031
++[*] Sending - Malicious Tabular Response [field metadata past the packet]: 4096 bytes
++
++Warning: mysqli::query(): Premature end of data (mysqlnd_wireprotocol.c:%d) in %s on line %d
++
++Warning: mysqli::query(): Result set field packet shorter than expected in %s on line %d
++bool(false)
++done!
+diff --git a/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-no-fixed-block.phpt b/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-no-fixed-block.phpt
+new file mode 100644
+index 00000000000..7e3289e3b47
+--- /dev/null
++++ b/ext/mysqli/tests/ghsa-588p-2r25-9crr-rset-field-no-fixed-block.phpt
+@@ -0,0 +1,38 @@
++--TEST--
++GHSA-588p-2r25-9crr (Heap over-reads in mysqlnd packet parsers - rset field length byte past the packet)
++--EXTENSIONS--
++mysqli
++--INI--
++mysqlnd.net_cmd_buffer_size=4096
++--FILE--
++<?php
++require_once 'fake_server.inc';
++
++$process = run_fake_server_in_background('rset_field_no_fixed_block');
++$process->wait();
++
++try {
++    $conn = new mysqli("127.0.0.1", "root", "", "", $process->getPort());
++    var_dump($conn->query("SELECT 1"));
++} catch (mysqli_sql_exception $e) {
++    echo $e->getMessage(), PHP_EOL;
++}
++
++$process->terminate();
++
++print "done!";
++?>
++--EXPECTF--
++[*] Server started on 127.0.0.1:%d
++[*] Connection established
++[*] Sending - Server Greeting: 580000000a352e352e352d31302e352e31382d4d6172696144420003000000473e3f6047257c6700fef7080200ff81150000000000000f0000006c6b55463f49335f686c6431006d7973716c5f6e61746976655f70617373776f7264
++[*] Received: 6900000185a21a00000000c0080000000000000000000000000000000000000000000000726f6f7400006d7973716c5f6e61746976655f70617373776f7264002c0c5f636c69656e745f6e616d65076d7973716c6e640c5f7365727665725f686f7374093132372e302e302e31
++[*] Sending - Server OK: 0700000200000002000000
++[*] Received: 090000000353454c4543542031
++[*] Sending - Malicious Tabular Response [field length byte past the packet]: 4096 bytes
++
++Warning: mysqli::query(): Premature end of data (mysqlnd_wireprotocol.c:%d) in %s on line %d
++
++Warning: mysqli::query(): Result set field packet shorter than expected in %s on line %d
++bool(false)
++done!
+diff --git a/ext/mysqlnd/mysqlnd_alloc.c b/ext/mysqlnd/mysqlnd_alloc.c
+index dd11483b685..6e873e53496 100644
+--- a/ext/mysqlnd/mysqlnd_alloc.c
++++ b/ext/mysqlnd/mysqlnd_alloc.c
+@@ -306,8 +306,10 @@ static char * _mysqlnd_pestrndup(const char * const ptr, size_t length, bool per
+ 		size_t l = length;
+ 		char * p = (char *) ptr;
+ 		char * dest = (char *) FAKE_PTR(ret);
+-		while (*p && l--) {
++		/* Check the length first: ptr[length] can be past the end of the source */
++		while (l && *p) {
+ 			*dest++ = *p++;
++			l--;
+ 		}
+ 		*dest = '\0';
+ 	}
+diff --git a/ext/mysqlnd/mysqlnd_wireprotocol.c b/ext/mysqlnd/mysqlnd_wireprotocol.c
+index b5a9adcae65..0a4fc57b7ba 100644
+--- a/ext/mysqlnd/mysqlnd_wireprotocol.c
++++ b/ext/mysqlnd/mysqlnd_wireprotocol.c
+@@ -449,6 +449,7 @@ php_mysqlnd_greet_read(MYSQLND_CONN_DATA * conn, void * _packet)
+ 
+ 	if ((size_t) (p - buf) < packet->header.size) {
+ 		/* auth_plugin_data is split into two parts */
++		BAIL_IF_NOT_ENOUGH_DATA_EX(SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
+ 		memcpy(packet->authentication_plugin_data.s + SCRAMBLE_LENGTH_323, p, SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323);
+ 		p+= SCRAMBLE_LENGTH - SCRAMBLE_LENGTH_323;
+ 		p++; /* 0x0 at the end of the scramble and thus last byte in the packet in 5.1 and previous */
+@@ -1328,12 +1329,14 @@ php_mysqlnd_rset_field_read(MYSQLND_CONN_DATA * conn, void * _packet)
+ 	READ_RSET_FIELD(org_name);
+ 
+ 	/* 1 byte length */
++	BAIL_IF_NOT_ENOUGH_DATA;
+ 	if (UNEXPECTED(12 != *p)) {
+ 		DBG_ERR_FMT("Protocol error. Server sent false length. Expected 12 got %d", (int) *p);
+ 		php_error_docref(NULL, E_WARNING, "Protocol error. Server sent false length. Expected 12");
+ 	}
+ 
+-	if ((size_t)((p - begin) + 12) > packet->header.size) {
++	/* The length byte and 12 bytes of fixed-length fields */
++	if ((size_t)((p - begin) + 1 + 12) > packet->header.size) {
+ 		php_error_docref(NULL, E_WARNING, "Premature end of data (mysqlnd_wireprotocol.c:%u)", __LINE__);
+ 		goto premature_end;
+ 	}

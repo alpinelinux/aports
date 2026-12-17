@@ -1,0 +1,126 @@
+From 5f45565ce9ab822224f6f6247999275fcf20620c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E6=AD=A6=E7=94=B0=20=E6=86=B2=E5=A4=AA=E9=83=8E?=
+ <takeda@youmind.jp>
+Date: Mon, 12 Oct 2026 01:03:52 +0000
+Subject: [PATCH 15/16] Fix GHSA-2pc2-jj6q-5rph: SQL injection with gb18030 in
+ mysqlnd escaping
+
+A gb18030 lead byte that does not start a valid character was left
+unescaped. The server then read it together with the backslash added
+before the following quote as one character, so the quote ended the
+string literal.
+
+Escape such a lead byte as it is done for the other charsets. This
+affects mysqli_real_escape_string(), PDO::quote() and PDO emulated
+prepares.
+
+(cherry picked from commit d4ef038cf4e50cd122a05b43236150044f81e412)
+---
+ ext/mysqli/tests/ghsa-2pc2-jj6q-5rph.phpt    | 34 ++++++++++++++++++++
+ ext/mysqlnd/mysqlnd_charset.c                | 16 ++-------
+ ext/pdo_mysql/tests/ghsa-2pc2-jj6q-5rph.phpt | 28 ++++++++++++++++
+ 3 files changed, 64 insertions(+), 14 deletions(-)
+ create mode 100644 ext/mysqli/tests/ghsa-2pc2-jj6q-5rph.phpt
+ create mode 100644 ext/pdo_mysql/tests/ghsa-2pc2-jj6q-5rph.phpt
+
+diff --git a/ext/mysqli/tests/ghsa-2pc2-jj6q-5rph.phpt b/ext/mysqli/tests/ghsa-2pc2-jj6q-5rph.phpt
+new file mode 100644
+index 00000000000..15dfcdd1ab7
+--- /dev/null
++++ b/ext/mysqli/tests/ghsa-2pc2-jj6q-5rph.phpt
+@@ -0,0 +1,34 @@
++--TEST--
++GHSA-2pc2-jj6q-5rph: SQL injection with gb18030 (mysqli_real_escape_string)
++--EXTENSIONS--
++mysqli
++--SKIPIF--
++<?php
++require_once 'skipifconnectfailure.inc';
++require_once 'connect.inc';
++mysqli_report(MYSQLI_REPORT_OFF);
++$link = my_mysqli_connect($host, $user, $passwd, $db, $port, $socket);
++if (!$link->set_charset('gb18030')) {
++    die("skip Cannot set charset 'gb18030'");
++}
++?>
++--FILE--
++<?php
++require_once 'connect.inc';
++$link = my_mysqli_connect($host, $user, $passwd, $db, $port, $socket);
++$link->set_charset('gb18030');
++
++$escaped = $link->real_escape_string("\x81' OR 1=1 -- ");
++var_dump(bin2hex($escaped));
++var_dump($link->query("SELECT 'x' = '$escaped'")->fetch_row()[0]);
++
++// Truncated 4 byte character.
++var_dump(bin2hex($link->real_escape_string("\x81\x30\x81'")));
++// Valid 2 and 4 byte characters.
++var_dump(bin2hex($link->real_escape_string("\x81\x5c\x81\x30\x81\x30'")));
++?>
++--EXPECT--
++string(30) "5c815c27204f5220313d31202d2d20"
++string(1) "0"
++string(14) "5c81305c815c27"
++string(16) "815c813081305c27"
+diff --git a/ext/mysqlnd/mysqlnd_charset.c b/ext/mysqlnd/mysqlnd_charset.c
+index 802822128be..712bcbb553a 100644
+--- a/ext/mysqlnd/mysqlnd_charset.c
++++ b/ext/mysqlnd/mysqlnd_charset.c
+@@ -437,20 +437,8 @@ static unsigned int mysqlnd_mbcharlen_utf32(const unsigned int utf32 __attribute
+ 
+ static unsigned int mysqlnd_mbcharlen_gb18030(const unsigned int c)
+ {
+-	if (c <= 0xFF) {
+-		return !is_gb18030_odd(c);
+-	}
+-	if (c > 0xFFFF || !is_gb18030_odd((c >> 8) & 0xFF)) {
+-		return 0;
+-	}
+-	if (is_gb18030_even_2((c & 0xFF))) {
+-	    return 2;
+-	}
+-	if (is_gb18030_even_4((c & 0xFF))) {
+-		return 4;
+-	}
+-
+-	return 0;
++	/* A lead byte starts a 2 or 4 byte character. */
++	return (is_gb18030_odd(c)) ? 2 : 1;
+ }
+ 
+ 
+diff --git a/ext/pdo_mysql/tests/ghsa-2pc2-jj6q-5rph.phpt b/ext/pdo_mysql/tests/ghsa-2pc2-jj6q-5rph.phpt
+new file mode 100644
+index 00000000000..b833f0fe53a
+--- /dev/null
++++ b/ext/pdo_mysql/tests/ghsa-2pc2-jj6q-5rph.phpt
+@@ -0,0 +1,28 @@
++--TEST--
++GHSA-2pc2-jj6q-5rph: SQL injection with gb18030 (PDO::quote and emulated prepares)
++--EXTENSIONS--
++pdo_mysql
++--SKIPIF--
++<?php
++require_once __DIR__ . '/mysql_pdo_test.inc';
++MySQLPDOTest::skip();
++try {
++    MySQLPDOTest::factory('PDO', false, null, ['charset' => 'gb18030']);
++} catch (PDOException $e) {
++    die("skip Cannot set charset 'gb18030'");
++}
++?>
++--FILE--
++<?php
++require_once __DIR__ . '/mysql_pdo_test.inc';
++$db = MySQLPDOTest::factory('PDO', false, null, ['charset' => 'gb18030']);
++$db->setAttribute(PDO::ATTR_EMULATE_PREPARES, true);
++
++var_dump(bin2hex($db->quote("\x81' OR 1=1 -- ")));
++$stmt = $db->prepare("SELECT 'x' = ?");
++$stmt->execute(["\x81' OR 1=1 -- "]);
++var_dump($stmt->fetchColumn());
++?>
++--EXPECT--
++string(34) "275c815c27204f5220313d31202d2d2027"
++int(0)

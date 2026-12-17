@@ -1,0 +1,176 @@
+From 0cc6a4c651ef60425556961229041720489563ad Mon Sep 17 00:00:00 2001
+From: Ilia Alshanetsky <ilia@ilia.ws>
+Date: Sun, 6 Sep 2026 11:00:21 -0400
+Subject: [PATCH 05/16] soap: reject self-referential schema group and
+ attributeGroup fix-up
+
+schema_content_model_fixup() and schema_attributegroup_fixup() followed a
+group ref back into schema_type_fixup() with nothing tracking the types
+already being fixed up, so a schema whose group references itself
+recursed until the C stack ran out. Track the in-progress types in the
+sdl context and raise a parse error when one is re-entered.
+
+Closes GH-23600
+
+(cherry picked from commit 797e3ea97599e3276bc71c1350ed056af435e4a4)
+(cherry picked from commit 5e9f4aded30a5b2451c5cc04eb1414c1a57d6d4e)
+---
+ ext/soap/php_schema.c                        | 11 +++++
+ ext/soap/tests/schema-selfref-attrgroup.phpt | 44 +++++++++++++++++++
+ ext/soap/tests/schema-selfref-group.phpt     | 46 ++++++++++++++++++++
+ 3 files changed, 101 insertions(+)
+ create mode 100644 ext/soap/tests/schema-selfref-attrgroup.phpt
+ create mode 100644 ext/soap/tests/schema-selfref-group.phpt
+
+diff --git a/ext/soap/php_schema.c b/ext/soap/php_schema.c
+index 9d6e73933d0..b1d522b6b37 100644
+--- a/ext/soap/php_schema.c
++++ b/ext/soap/php_schema.c
+@@ -2140,6 +2140,10 @@ static void schema_attributegroup_fixup(sdlCtx *ctx, sdlAttributePtr attr, HashT
+ 		if (ctx->attributeGroups != NULL) {
+ 			tmp = (sdlTypePtr)schema_find_by_ref(ctx->attributeGroups, attr->ref);
+ 			if (tmp) {
++				if (zend_hash_index_find_ptr(&ctx->fixupInProgress, (zend_ulong)tmp) != NULL) {
++					soap_error1(E_ERROR, "Parsing Schema: recursive attributeGroup 'ref' attribute '%s'", attr->ref);
++				}
++				zend_hash_index_add_ptr(&ctx->fixupInProgress, (zend_ulong)tmp, tmp);
+ 				if (tmp->attributes) {
+ 					zend_hash_internal_pointer_reset(tmp->attributes);
+ 					while ((tmp_attr = zend_hash_get_current_data_ptr(tmp->attributes)) != NULL) {
+@@ -2175,6 +2179,7 @@ static void schema_attributegroup_fixup(sdlCtx *ctx, sdlAttributePtr attr, HashT
+ 						}
+ 					}
+ 				}
++				zend_hash_index_del(&ctx->fixupInProgress, (zend_ulong)tmp);
+ 			}
+ 		}
+ 		efree(attr->ref);
+@@ -2189,6 +2194,9 @@ static void schema_content_model_fixup(sdlCtx *ctx, sdlContentModelPtr model)
+ 			sdlTypePtr tmp;
+ 
+ 			if (ctx->sdl->groups && (tmp = zend_hash_str_find_ptr(ctx->sdl->groups, model->u.group_ref, strlen(model->u.group_ref))) != NULL) {
++				if (zend_hash_index_find_ptr(&ctx->fixupInProgress, (zend_ulong)tmp) != NULL) {
++					soap_error1(E_ERROR, "Parsing Schema: recursive group 'ref' attribute '%s'", model->u.group_ref);
++				}
+ 				schema_type_fixup(ctx, tmp);
+ 				efree(model->u.group_ref);
+ 				model->kind = XSD_CONTENT_GROUP;
+@@ -2232,6 +2240,8 @@ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+ 	sdlTypePtr tmp;
+ 	sdlAttributePtr attr;
+ 
++	zend_hash_index_add_ptr(&ctx->fixupInProgress, (zend_ulong)type, type);
++
+ 	if (type->ref != NULL) {
+ 		if (ctx->sdl->elements != NULL) {
+ 			tmp = (sdlTypePtr)schema_find_by_ref(ctx->sdl->elements, type->ref);
+@@ -2284,6 +2294,7 @@ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+ 			}
+ 		}
+ 	}
++	zend_hash_index_del(&ctx->fixupInProgress, (zend_ulong)type);
+ }
+ 
+ void schema_pass2(sdlCtx *ctx)
+diff --git a/ext/soap/tests/schema-selfref-attrgroup.phpt b/ext/soap/tests/schema-selfref-attrgroup.phpt
+new file mode 100644
+index 00000000000..668826ea6c3
+--- /dev/null
++++ b/ext/soap/tests/schema-selfref-attrgroup.phpt
+@@ -0,0 +1,44 @@
++--TEST--
++SOAP XML Schema: self-referential attributeGroup fix-up recursion is rejected
++--EXTENSIONS--
++soap
++--FILE--
++<?php
++$wsdl = '<?xml version="1.0"?>
++<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
++             xmlns:tns="urn:test" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++ <types>
++  <xsd:schema targetNamespace="urn:test" xmlns="http://www.w3.org/2001/XMLSchema">
++   <attributeGroup name="A">
++    <attribute name="a" type="string"/>
++    <attributeGroup ref="tns:A"/>
++   </attributeGroup>
++   <element name="root">
++    <complexType><attributeGroup ref="tns:A"/></complexType>
++   </element>
++  </xsd:schema>
++ </types>
++ <message name="m"><part name="p" element="tns:root"/></message>
++ <portType name="pt"><operation name="op"><input message="tns:m"/></operation></portType>
++ <binding name="b" type="tns:pt"><soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/>
++  <operation name="op"><soap:operation soapAction="" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/><input><soap:body use="literal" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/></input></operation>
++ </binding>
++ <service name="s"><port name="p1" binding="tns:b"><soap:address location="http://localhost/x" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/></port></service>
++</definitions>';
++$file = __DIR__ . '/schema-selfref-attrgroup.wsdl';
++file_put_contents($file, $wsdl);
++try {
++	$c = new SoapClient($file, ['exceptions' => true, 'cache_wsdl' => WSDL_CACHE_NONE]);
++	echo "parsed ok\n";
++} catch (Throwable $e) {
++	echo $e::class, ": ", substr($e->getMessage(), 0, 120), "\n";
++}
++echo "done\n";
++?>
++--CLEAN--
++<?php
++@unlink(__DIR__ . '/schema-selfref-attrgroup.wsdl');
++?>
++--EXPECTF--
++SoapFault: SOAP-ERROR: Parsing Schema: recursive attributeGroup 'ref' attribute '%s'
++done
+diff --git a/ext/soap/tests/schema-selfref-group.phpt b/ext/soap/tests/schema-selfref-group.phpt
+new file mode 100644
+index 00000000000..be9d7df524f
+--- /dev/null
++++ b/ext/soap/tests/schema-selfref-group.phpt
+@@ -0,0 +1,46 @@
++--TEST--
++SOAP XML Schema: self-referential group fix-up recursion is rejected
++--EXTENSIONS--
++soap
++--FILE--
++<?php
++$wsdl = '<?xml version="1.0"?>
++<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
++             xmlns:tns="urn:test" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
++ <types>
++  <xsd:schema targetNamespace="urn:test" xmlns="http://www.w3.org/2001/XMLSchema">
++   <group name="A">
++    <sequence>
++     <element name="a" type="string"/>
++     <group ref="tns:A"/>
++    </sequence>
++   </group>
++   <element name="root">
++    <complexType><group ref="tns:A"/></complexType>
++   </element>
++  </xsd:schema>
++ </types>
++ <message name="m"><part name="p" element="tns:root"/></message>
++ <portType name="pt"><operation name="op"><input message="tns:m"/></operation></portType>
++ <binding name="b" type="tns:pt"><soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/>
++  <operation name="op"><soap:operation soapAction="" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/><input><soap:body use="literal" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/></input></operation>
++ </binding>
++ <service name="s"><port name="p1" binding="tns:b"><soap:address location="http://localhost/x" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"/></port></service>
++</definitions>';
++$file = __DIR__ . '/schema-selfref-group.wsdl';
++file_put_contents($file, $wsdl);
++try {
++	$c = new SoapClient($file, ['exceptions' => true, 'cache_wsdl' => WSDL_CACHE_NONE]);
++	echo "parsed ok\n";
++} catch (Throwable $e) {
++	echo $e::class, ": ", substr($e->getMessage(), 0, 120), "\n";
++}
++echo "done\n";
++?>
++--CLEAN--
++<?php
++@unlink(__DIR__ . '/schema-selfref-group.wsdl');
++?>
++--EXPECTF--
++SoapFault: SOAP-ERROR: Parsing Schema: recursive group 'ref' attribute '%s'
++done

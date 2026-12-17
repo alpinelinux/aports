@@ -1,0 +1,318 @@
+From 691420d98460d170c32fe7c80077c31aacdf6e90 Mon Sep 17 00:00:00 2001
+From: Alexandre Daubois <alex.daubois@gmail.com>
+Date: Wed, 2 Dec 2026 11:40:27 +0100
+Subject: [PATCH 06/16] Fix GHSA-2j6r-mvv5-p6pf: unbounded recursion in
+ ext/soap schema group and attributeGroup fix-up
+
+(cherry picked from commit 4c8dc6d641486ce484d355d64b2d9de385cb20ba)
+---
+ ext/soap/php_schema.c                         |  42 +++++++-
+ ext/soap/php_sdl.h                            |   2 +
+ .../tests/GHSA-2j6r-mvv5-p6pf-attrgroup.phpt  |  52 +++++++++
+ ext/soap/tests/GHSA-2j6r-mvv5-p6pf.phpt       | 101 ++++++++++++++++++
+ 4 files changed, 193 insertions(+), 4 deletions(-)
+ create mode 100644 ext/soap/tests/GHSA-2j6r-mvv5-p6pf-attrgroup.phpt
+ create mode 100644 ext/soap/tests/GHSA-2j6r-mvv5-p6pf.phpt
+
+diff --git a/ext/soap/php_schema.c b/ext/soap/php_schema.c
+index b1d522b6b37..2f2b9f4c54b 100644
+--- a/ext/soap/php_schema.c
++++ b/ext/soap/php_schema.c
+@@ -2131,11 +2131,26 @@ static void schema_attribute_fixup(sdlCtx *ctx, sdlAttributePtr attr)
+ 	}
+ }
+ 
++static void schema_check_depth(unsigned int depth)
++{
++	if (depth > SOAP_MAX_XML_DEPTH) {
++		soap_error0(E_ERROR, "Parsing Schema: nesting level too deep");
++	}
++}
++
++static unsigned int schema_type_depth(sdlCtx *ctx, sdlTypePtr type)
++{
++	zval *depth = zend_hash_index_find(&ctx->typeDepths, (zend_ulong)(uintptr_t)type);
++
++	return depth ? Z_LVAL_P(depth) : 0;
++}
++
+ static void schema_attributegroup_fixup(sdlCtx *ctx, sdlAttributePtr attr, HashTable *ht)
+ {
+ 	sdlTypePtr tmp;
+ 	sdlAttributePtr tmp_attr;
+ 
++	schema_check_depth(++ctx->fixupDepth);
+ 	if (attr->ref != NULL) {
+ 		if (ctx->attributeGroups != NULL) {
+ 			tmp = (sdlTypePtr)schema_find_by_ref(ctx->attributeGroups, attr->ref);
+@@ -2185,10 +2200,14 @@ static void schema_attributegroup_fixup(sdlCtx *ctx, sdlAttributePtr attr, HashT
+ 		efree(attr->ref);
+ 		attr->ref = NULL;
+ 	}
++	ctx->fixupDepth--;
+ }
+ 
+-static void schema_content_model_fixup(sdlCtx *ctx, sdlContentModelPtr model)
++static unsigned int schema_content_model_fixup(sdlCtx *ctx, sdlContentModelPtr model)
+ {
++	unsigned int depth = 0;
++
++	schema_check_depth(++ctx->fixupDepth);
+ 	switch (model->kind) {
+ 		case XSD_CONTENT_GROUP_REF: {
+ 			sdlTypePtr tmp;
+@@ -2204,8 +2223,11 @@ static void schema_content_model_fixup(sdlCtx *ctx, sdlContentModelPtr model)
+ 			} else {
+ 				soap_error1(E_ERROR, "Parsing Schema: unresolved group 'ref' attribute '%s'", model->u.group_ref);
+ 			}
+-			break;
+ 		}
++		ZEND_FALLTHROUGH;
++		case XSD_CONTENT_GROUP:
++			depth = schema_type_depth(ctx, model->u.group);
++			break;
+ 		case XSD_CONTENT_CHOICE: {
+ 			if (model->max_occurs != 1) {
+ 				sdlContentModelPtr tmp;
+@@ -2226,13 +2248,18 @@ static void schema_content_model_fixup(sdlCtx *ctx, sdlContentModelPtr model)
+ 			sdlContentModelPtr tmp;
+ 
+ 			ZEND_HASH_FOREACH_PTR(model->u.content, tmp) {
+-				schema_content_model_fixup(ctx, tmp);
++				unsigned int tmp_depth = schema_content_model_fixup(ctx, tmp);
++
++				depth = MAX(depth, tmp_depth);
+ 			} ZEND_HASH_FOREACH_END();
+ 			break;
+ 		}
+ 		default:
+ 			break;
+ 	}
++	ctx->fixupDepth--;
++	schema_check_depth(++depth);
++	return depth;
+ }
+ 
+ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+@@ -2240,6 +2267,7 @@ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+ 	sdlTypePtr tmp;
+ 	sdlAttributePtr attr;
+ 
++	schema_check_depth(++ctx->fixupDepth);
+ 	zend_hash_index_add_ptr(&ctx->fixupInProgress, (zend_ulong)type, type);
+ 
+ 	if (type->ref != NULL) {
+@@ -2273,7 +2301,10 @@ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+ 		} ZEND_HASH_FOREACH_END();
+ 	}
+ 	if (type->model) {
+-		schema_content_model_fixup(ctx, type->model);
++		zval depth;
++
++		ZVAL_LONG(&depth, schema_content_model_fixup(ctx, type->model));
++		zend_hash_index_update(&ctx->typeDepths, (zend_ulong)(uintptr_t)type, &depth);
+ 	}
+ 	if (type->attributes) {
+ 		HashPosition pos;
+@@ -2295,6 +2326,7 @@ static void schema_type_fixup(sdlCtx *ctx, sdlTypePtr type)
+ 		}
+ 	}
+ 	zend_hash_index_del(&ctx->fixupInProgress, (zend_ulong)type);
++	ctx->fixupDepth--;
+ }
+ 
+ void schema_pass2(sdlCtx *ctx)
+@@ -2304,6 +2336,7 @@ void schema_pass2(sdlCtx *ctx)
+ 	sdlTypePtr type;
+ 
+ 	zend_hash_init(&ctx->fixupInProgress, 0, NULL, NULL, 0);
++	zend_hash_init(&ctx->typeDepths, 0, NULL, NULL, 0);
+ 
+ 	if (ctx->attributes) {
+ 		ZEND_HASH_FOREACH_PTR(ctx->attributes, attr) {
+@@ -2340,6 +2373,7 @@ void schema_pass2(sdlCtx *ctx)
+ 	}
+ 
+ 	zend_hash_destroy(&ctx->fixupInProgress);
++	zend_hash_destroy(&ctx->typeDepths);
+ }
+ 
+ void delete_model(zval *zv)
+diff --git a/ext/soap/php_sdl.h b/ext/soap/php_sdl.h
+index 6eb6c153335..515f35f7137 100644
+--- a/ext/soap/php_sdl.h
++++ b/ext/soap/php_sdl.h
+@@ -74,6 +74,8 @@ typedef struct sdlCtx {
+ 	HashTable *attributes;       /* array of sdlAttributePtr */
+ 	HashTable *attributeGroups;  /* array of sdlTypesPtr */
+ 	HashTable fixupInProgress;
++	HashTable typeDepths;        /* model depth by sdlTypePtr, a resolved group is not walked again */
++	unsigned int fixupDepth;
+ 	php_stream_context *context;
+ 	zval               old_header;
+ } sdlCtx;
+diff --git a/ext/soap/tests/GHSA-2j6r-mvv5-p6pf-attrgroup.phpt b/ext/soap/tests/GHSA-2j6r-mvv5-p6pf-attrgroup.phpt
+new file mode 100644
+index 00000000000..664db562e92
+--- /dev/null
++++ b/ext/soap/tests/GHSA-2j6r-mvv5-p6pf-attrgroup.phpt
+@@ -0,0 +1,52 @@
++--TEST--
++GHSA-2j6r-mvv5-p6pf: Stack overflow on a deep chain of schema attributeGroup references
++--EXTENSIONS--
++soap
++--INI--
++soap.wsdl_cache_enabled=0
++--FILE--
++<?php
++function server(int $n): void
++{
++    $groups = '';
++    for ($i = 1; $i <= $n; $i++) {
++        $inner = $i < $n ? '<attributeGroup ref="tns:A' . ($i + 1) . '"/>' : '';
++        $groups .= '<attributeGroup name="A' . $i . '"><attribute name="a' . $i . '" type="string"/>' . $inner . '</attributeGroup>';
++    }
++
++    $file = __DIR__ . '/GHSA-2j6r-mvv5-p6pf-attrgroup.wsdl';
++    file_put_contents($file, <<<WSDL
++    <?xml version="1.0"?>
++    <definitions xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:tns="urn:test" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" targetNamespace="urn:test">
++     <types>
++      <xsd:schema targetNamespace="urn:test" xmlns="http://www.w3.org/2001/XMLSchema">
++       $groups
++       <element name="root"><complexType><attributeGroup ref="tns:A1"/></complexType></element>
++      </xsd:schema>
++     </types>
++     <message name="m"><part name="p" element="tns:root"/></message>
++     <portType name="pt"><operation name="op"><input message="tns:m"/></operation></portType>
++     <binding name="b" type="tns:pt"><soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
++      <operation name="op"><soap:operation soapAction=""/><input><soap:body use="literal"/></input></operation>
++     </binding>
++     <service name="s"><port name="p1" binding="tns:b"><soap:address location="http://localhost/x"/></port></service>
++    </definitions>
++    WSDL);
++
++    new SoapServer($file);
++    echo "$n attributeGroups: loaded\n";
++}
++
++server(10);
++server(2000);
++server(2100);
++?>
++--CLEAN--
++<?php
++@unlink(__DIR__ . '/GHSA-2j6r-mvv5-p6pf-attrgroup.wsdl');
++?>
++--EXPECT--
++10 attributeGroups: loaded
++2000 attributeGroups: loaded
++<?xml version="1.0" encoding="UTF-8"?>
++<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/"><SOAP-ENV:Body><SOAP-ENV:Fault><faultcode>WSDL</faultcode><faultstring>SOAP-ERROR: Parsing Schema: nesting level too deep</faultstring></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>
+diff --git a/ext/soap/tests/GHSA-2j6r-mvv5-p6pf.phpt b/ext/soap/tests/GHSA-2j6r-mvv5-p6pf.phpt
+new file mode 100644
+index 00000000000..94088889f1a
+--- /dev/null
++++ b/ext/soap/tests/GHSA-2j6r-mvv5-p6pf.phpt
+@@ -0,0 +1,101 @@
++--TEST--
++GHSA-2j6r-mvv5-p6pf: Stack overflow on a deep chain of schema group references
++--EXTENSIONS--
++soap
++--INI--
++soap.wsdl_cache_enabled=0
++--FILE--
++<?php
++function chain(int $n, int $sequences = 1, bool $reverse = false): string
++{
++    $groups = [];
++    for ($i = 1; $i <= $n; $i++) {
++        $inner = $i < $n ? '<group ref="tns:g' . ($i + 1) . '"/>' : '<element name="leaf" type="string"/>';
++        $groups[] = '<group name="g' . $i . '">' . str_repeat('<sequence>', $sequences) . $inner . str_repeat('</sequence>', $sequences) . '</group>';
++    }
++
++    return implode('', $reverse ? array_reverse($groups) : $groups);
++}
++
++function siblings(int $n): string
++{
++    $groups = '';
++    for ($i = 1; $i <= $n; $i++) {
++        $groups .= '<group name="s' . $i . '"><sequence><element name="e' . $i . '" type="string"/></sequence></group>';
++    }
++
++    return $groups . '<group name="g1"><sequence><group ref="tns:s1"/><group ref="tns:s' . $n . '"/></sequence></group>';
++}
++
++$file = __DIR__ . '/GHSA-2j6r-mvv5-p6pf.wsdl';
++$cases = [
++    'chain of 10' => chain(10),
++    'chain of 500' => chain(500),
++    'chain of 600' => chain(600),
++    'reversed chain of 600' => chain(600, reverse: true),
++    'reversed chain of 1000' => chain(1000, reverse: true),
++    'chain of 63 with 30 nested sequences' => chain(63, sequences: 30),
++    '5000 sibling groups' => siblings(5000),
++];
++
++foreach ($cases as $name => $groups) {
++    file_put_contents($file, <<<WSDL
++    <?xml version="1.0"?>
++    <definitions xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:tns="urn:test" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" targetNamespace="urn:test">
++     <types>
++      <xsd:schema targetNamespace="urn:test" xmlns="http://www.w3.org/2001/XMLSchema">
++       $groups
++       <element name="root"><complexType><group ref="tns:g1"/></complexType></element>
++      </xsd:schema>
++     </types>
++     <message name="m"><part name="p" element="tns:root"/></message>
++     <portType name="pt"><operation name="op"><input message="tns:m"/></operation></portType>
++     <binding name="b" type="tns:pt"><soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
++      <operation name="op"><soap:operation soapAction=""/><input><soap:body use="literal"/></input></operation>
++     </binding>
++     <service name="s"><port name="p1" binding="tns:b"><soap:address location="http://localhost/x"/></port></service>
++    </definitions>
++    WSDL);
++
++    echo "$name: ";
++    try {
++        $client = new SoapClient($file);
++        var_dump($client->__getTypes());
++    } catch (Throwable $e) {
++        echo $e::class, ": ", $e->getMessage(), "\n";
++    }
++}
++?>
++--CLEAN--
++<?php
++@unlink(__DIR__ . '/GHSA-2j6r-mvv5-p6pf.wsdl');
++?>
++--EXPECT--
++chain of 10: array(1) {
++  [0]=>
++  string(29) "struct root {
++ string leaf;
++}"
++}
++chain of 500: array(1) {
++  [0]=>
++  string(29) "struct root {
++ string leaf;
++}"
++}
++chain of 600: SoapFault: SOAP-ERROR: Parsing Schema: nesting level too deep
++reversed chain of 600: array(1) {
++  [0]=>
++  string(29) "struct root {
++ string leaf;
++}"
++}
++reversed chain of 1000: SoapFault: SOAP-ERROR: Parsing Schema: nesting level too deep
++chain of 63 with 30 nested sequences: SoapFault: SOAP-ERROR: Parsing Schema: nesting level too deep
++5000 sibling groups: array(1) {
++  [0]=>
++  string(42) "struct root {
++ string e1;
++ string e5000;
++}"
++}
