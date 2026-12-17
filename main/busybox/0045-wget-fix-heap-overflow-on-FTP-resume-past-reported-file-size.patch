@@ -1,0 +1,52 @@
+https://lists.busybox.net/pipermail/busybox/2026-December/092706.html
+
+From: Radoslav Kolev <radoslav.kolev@suse.com>
+Date: Thu, 17 Dec 2026 09:44:31 +0000
+Subject: [PATCH] wget: fix heap overflow on FTP resume past reported file size (CVE-2026-124747)
+
+When continuing a download (-c) over FTP, content_len is the SIZE
+reported by the server minus the size of the local partial file.
+Nothing checked that the resume offset does not exceed the reported
+size, so a malicious server can make content_len negative.
+
+The read loop then truncated the 64-bit content_len to int: a negative
+value more than 2 GiB below zero becomes a large positive int, which is
+used as the fread() size into the fixed-size heap buffer G.wget_buf,
+overflowing it with server-controlled data.
+
+Reject a resume offset beyond the reported file size, and compare the
+full off_t in the read loop instead of a truncated int.
+---
+ networking/wget.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/networking/wget.c b/networking/wget.c
+index ec3767793..cfbbc7ffb 100644
+--- a/networking/wget.c
++++ b/networking/wget.c
+@@ -898,9 +898,14 @@ static FILE* prepare_ftp_session(FILE **dfpp, struct host_info *target, len_and_
+ 
+ 	if (G.beg_range != 0) {
+ 		sprintf(G.wget_buf, "REST %"OFF_FMT"u", G.beg_range);
+-		if (ftpcmd(G.wget_buf, NULL, sfp) == 350)
++		if (ftpcmd(G.wget_buf, NULL, sfp) == 350) {
++			/* Server-supplied SIZE can be smaller than what we have:
++			 * content_len must not go negative (CVE-2026-124747) */
++			if (G.got_clen && G.beg_range > G.content_len)
++				bb_error_msg_and_die("REST offset %"OFF_FMT"u exceeds file size %"OFF_FMT"u",
++					G.beg_range, G.content_len);
+ 			G.content_len -= G.beg_range;
+-		else
++		} else
+ 			reset_beg_range_to_zero();
+ 	}
+ 
+@@ -968,7 +973,7 @@ static void NOINLINE retrieve_file_data(FILE *dfp)
+ 			rdsz = sizeof(G.wget_buf);
+ 			if (G.got_clen) {
+ 				if (G.content_len < (off_t)sizeof(G.wget_buf)) {
+-					if ((int)G.content_len <= 0)
++					if (G.content_len <= 0) /* don't truncate off_t to int */
+ 						break;
+ 					rdsz = (unsigned)G.content_len;
+ 				}
