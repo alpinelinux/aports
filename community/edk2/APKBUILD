@@ -38,43 +38,38 @@ source="$pkgname-$pkgver.tar.gz::https://github.com/tianocore/edk2/archive/$_rea
 	"
 builddir="$srcdir/$pkgname-$_realver"
 
-PLATFORM="ShellPkg/ShellPkg.dsc Features/Ext4Pkg/Ext4Pkg.dsc"
+_platforms="ShellPkg/ShellPkg.dsc Features/Ext4Pkg/Ext4Pkg.dsc"
 case "$CARCH" in
-	x86)
-		TARGET_ARCH=IA32
-		PLATFORM="$PLATFORM OvmfPkg/OvmfPkgIa32X64.dsc"
-		;;
 	x86_64)
-		TARGET_ARCH=X64
-		# OvmfPkgX64.dsc is built separately in build()
-		PLATFORM="$PLATFORM OvmfPkg/OvmfXen.dsc"
+		_arch=X64
+		_platforms="$_platforms OvmfPkg/OvmfPkgX64.dsc OvmfPkg/OvmfXen.dsc"
 		subpackages="$subpackages ovmf:_ovmf:noarch ovmf-xen:_xen:noarch"
 		;;
 	aarch64)
-		TARGET_ARCH=AARCH64
-		PLATFORM="$PLATFORM ArmVirtPkg/ArmVirtQemu.dsc"
+		_arch=AARCH64
+		_platforms="$_platforms ArmVirtPkg/ArmVirtQemu.dsc"
 		subpackages="$subpackages aavmf::noarch"
 		;;
 	loongarch64)
-		TARGET_ARCH=LOONGARCH64
-		PLATFORM="$PLATFORM Platform/Loongson/LoongArchQemuPkg/Loongson.dsc"
+		_arch=LOONGARCH64
+		_platforms="$_platforms Platform/Loongson/LoongArchQemuPkg/Loongson.dsc"
 		subpackages="$subpackages edk2-loongarch64:_loongarch64:noarch"
 		;;
 	riscv64)
-		TARGET_ARCH=RISCV64
-		PLATFORM="$PLATFORM OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc"
+		_arch=RISCV64
+		_platforms="$_platforms OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc"
 		subpackages="$subpackages ovmf:_ovmf_riscv64:noarch"
 		;;
 esac
 
-TOOLCHAIN=GCC
-RELEASE=RELEASE
+_toolchain=GCC
+_release=RELEASE
 
 prepare() {
 	# unix line endings for the files to be patched
 	sed -e 's/\r$//' -i BaseTools/Source/C/VfrCompile/VfrUtilityLib.cpp \
 		BaseTools/Source/C/VolInfo/VolInfo.c
-	if [ "$CARCH" = "aarch64" ] || [ "$CARCH" = "loongarch64" ] || [ "$CARCH" = "riscv64" ]; then
+	if [ "$CARCH" != "x86_64" ]; then
 		rm -rf MdePkg/Library/BaseFdtLib/libfdt
 		ln -s "$srcdir"/pylibfdt-$_libfdtver \
 			MdePkg/Library/BaseFdtLib/libfdt
@@ -116,32 +111,44 @@ build() {
 	bash -c ". edksetup.sh"
 	make -C BaseTools
 
-	for _p in $PLATFORM; do
-		_edk2_build $_p -DSECURE_BOOT_ENABLE=TRUE -DTPM2_ENABLE=TRUE
+	local _p
+	for _p in $_platforms; do
+		case "$_p" in
+		OvmfPkg/OvmfPkgX64.dsc)
+			# Since edk2-stable202611 OVMF with Secure Boot refuses to boot
+			# (CpuDeadLoop) when the variable store is writable pflash
+			# and SMM is not required. Build a Secure Boot variant with SMM
+			# and a plain variant without Secure Boot.
+			_edk2_build $_p -DSECURE_BOOT_ENABLE=TRUE -DSMM_REQUIRE=TRUE -DTPM2_ENABLE=TRUE
+			rm -rf Build/OvmfX64-secboot
+			mv Build/OvmfX64 Build/OvmfX64-secboot
+			_edk2_build $_p -DTPM2_ENABLE=TRUE
+			;;
+		ArmVirtPkg/ArmVirtQemu.dsc|OvmfPkg/RiscVVirt/RiscVVirtQemu.dsc)
+			_edk2_build $_p -DSECURE_BOOT_ENABLE=TRUE -DTPM2_ENABLE=TRUE
+			;;
+		*)
+			_edk2_build $_p
+			;;
+		esac
 	done
-
-	if [ "$CARCH" = "x86_64" ]; then
-		# Since edk2-stable202611 OVMF with Secure Boot refuses to boot
-		# (CpuDeadLoop) when the variable store is writable pflash
-		# and SMM is not required. Build a Secure Boot variant with SMM
-		# and a plain variant without Secure Boot.
-		_edk2_build OvmfPkg/OvmfPkgX64.dsc \
-			-DSECURE_BOOT_ENABLE=TRUE -DSMM_REQUIRE=TRUE -DTPM2_ENABLE=TRUE
-		mv Build/OvmfX64 Build/OvmfX64-secboot
-		_edk2_build OvmfPkg/OvmfPkgX64.dsc -DTPM2_ENABLE=TRUE
-	fi
 }
 
 _edk2_build() {
 	local _p="$1"
 	shift
-	msg "Building Plaform Files $_p $*"
-	command build -b $RELEASE \
-		-a $TARGET_ARCH  \
-		-t $TOOLCHAIN \
+	msg "Building Platform Files $_p $*"
+	command build -b $_release \
+		-a $_arch \
+		-t $_toolchain \
 		-p $_p \
 		-n ${JOBS:-2} \
 		"$@"
+}
+
+# build output directory of a platform
+_out() {
+	echo "$builddir/Build/$1/${_release}_$_toolchain"
 }
 
 package() {
@@ -156,7 +163,8 @@ package() {
 	install BaseTools/Conf/*.template "$pkgdir"/usr/share/$pkgname/Conf
 	install BaseTools/Scripts/GccBase.lds "$pkgdir"/usr/share/$pkgname/Scripts
 
-	for i in $(find BaseTools/Source/Python -type d -maxdepth 1); do
+	for i in BaseTools/Source/Python/*/; do
+		i=${i%/}
 		local mod=${i##*/}
 		test -f "$i/$mod.py" || continue
 		cp -R BaseTools/Source/Python/"$mod" "$pkgdir"/usr/share/edk2/Python/
@@ -178,17 +186,17 @@ _shell() {
 	# full UEFI shell, as defined in ShellPkg/ShellPkg.dsc
 	local _full='EA4BB293-2D7F-4456-A681-1F22F42CD0BC'
 
-	install -Dm644 "$builddir"/Build/Shell/"$RELEASE"_"$TOOLCHAIN"/$TARGET_ARCH/Shell_$_min.efi \
+	install -Dm644 "$(_out Shell)"/$_arch/Shell_$_min.efi \
 		"$subpkgdir"/usr/share/edk2-shell/Shell.efi
 
-	install -Dm644 "$builddir"/Build/Shell/"$RELEASE"_"$TOOLCHAIN"/$TARGET_ARCH/Shell_$_full.efi \
+	install -Dm644 "$(_out Shell)"/$_arch/Shell_$_full.efi \
 		"$subpkgdir"/usr/share/edk2-shell/ShellFull.efi
 }
 
 _ext4() {
 	pkgdesc="EDK2 Ext4 filesystem driver"
 
-	install -Dm644 "$builddir"/Build/Ext4Pkg/"$RELEASE"_"$TOOLCHAIN"/$TARGET_ARCH/Ext4Dxe.efi \
+	install -Dm644 "$(_out Ext4Pkg)"/$_arch/Ext4Dxe.efi \
 		"$subpkgdir"/usr/share/edk2-ext4/Ext4Dxe.efi
 }
 
@@ -196,9 +204,7 @@ _ovmf() {
 	pkgdesc="Open Virtual Machine Firmware (OVMF) BIOS"
 	license="BSD MIT"
 
-	for fw in "$builddir"/Build/OvmfX64/"$RELEASE"_"$TOOLCHAIN"/FV/*.fd; do
-		install -Dm644 $fw "$subpkgdir"/usr/share/OVMF/${fw##*/}
-	done
+	install -Dm644 "$(_out OvmfX64)"/FV/*.fd -t "$subpkgdir"/usr/share/OVMF/
 
 	# dont ship memfd for now to save space
 	rm -f "$subpkgdir"/usr/share/OVMF/MEMFD.fd
@@ -206,7 +212,7 @@ _ovmf() {
 	# Secure Boot variant, requires SMM (qemu -machine q35,smm=on)
 	local _fw
 	for _fw in CODE VARS; do
-		install -Dm644 "$builddir"/Build/OvmfX64-secboot/"$RELEASE"_"$TOOLCHAIN"/FV/OVMF_$_fw.fd \
+		install -Dm644 "$(_out OvmfX64-secboot)"/FV/OVMF_$_fw.fd \
 			"$subpkgdir"/usr/share/OVMF/OVMF_$_fw.secboot.fd
 	done
 
@@ -218,7 +224,7 @@ _xen() {
 	pkgdesc="Open Virtual Machine Firmware (OVMF) - Xen build"
 	license="BSD MIT"
 
-	install -Dm644 "$builddir"/Build/OvmfXen/"$RELEASE"_"$TOOLCHAIN"/FV/OVMF.fd \
+	install -Dm644 "$(_out OvmfXen)"/FV/OVMF.fd \
 		"$subpkgdir"/usr/lib/xen/boot/ovmf.bin
 }
 
@@ -226,50 +232,40 @@ aavmf() {
 	pkgdesc="ARM (aarch64) Virtual Machine Firmware EFI"
 	license="BSD MIT"
 
-	dd if=/dev/zero \
-		of="$builddir"/Build/ArmVirtQemu-AArch64/"$RELEASE"_$TOOLCHAIN/FV/AAVMF_CODE.fd \
-		bs=1M seek=64 count=0
-	dd if="$builddir"/Build/ArmVirtQemu-AArch64/"$RELEASE"_$TOOLCHAIN/FV/QEMU_EFI.fd \
-		of="$builddir"/Build/ArmVirtQemu-AArch64/"$RELEASE"_$TOOLCHAIN/FV/AAVMF_CODE.fd \
-		conv=notrunc
-	dd if=/dev/zero \
-	of="$builddir"/Build/ArmVirtQemu-AArch64/"$RELEASE"_$TOOLCHAIN/FV/AAVMF_VARS.fd \
-		bs=1M seek=64 count=0
+	local _fv="$(_out ArmVirtQemu-AArch64)"/FV
+	dd if=/dev/zero of="$_fv"/AAVMF_CODE.fd bs=1M seek=64 count=0
+	dd if="$_fv"/QEMU_EFI.fd of="$_fv"/AAVMF_CODE.fd conv=notrunc
+	dd if=/dev/zero of="$_fv"/AAVMF_VARS.fd bs=1M seek=64 count=0
 
-	for fw in "$builddir"/Build/*/"$RELEASE"_"$TOOLCHAIN"/FV/*.fd; do
-		install -Dm644 $fw "$subpkgdir"/usr/share/AAVMF/${fw##*/}
-	done
+	install -Dm644 "$builddir"/Build/*/"$_release"_"$_toolchain"/FV/*.fd \
+		-t "$subpkgdir"/usr/share/AAVMF/
 }
 
 _loongarch64() {
 	pkgdesc="Loongarch64 Virtual Machine Firmware EFI"
 	license="BSD MIT"
 
-	for fw in "$builddir"/Build/LoongArchQemu/"$RELEASE"_"$TOOLCHAIN"/FV/*.fd; do
-		truncate -s 16M $fw
-		install -Dm644 $fw "$subpkgdir"/usr/share/edk2/loongarch64/${fw##*/}
-	done
-
-	install -d "$subpkgdir"/usr/share/edk2/loongarch64
+	truncate -s 16M "$(_out LoongArchQemu)"/FV/*.fd
+	install -Dm644 "$(_out LoongArchQemu)"/FV/*.fd \
+		-t "$subpkgdir"/usr/share/edk2/loongarch64/
 }
 
 _ovmf_riscv64() {
 	pkgdesc="RISC-V (riscv64) Virtual Machine Firmware EFI"
 	license="BSD MIT"
 
-	for fw in "$builddir"/Build/RiscVVirtQemu/"$RELEASE"_"$TOOLCHAIN"/FV/*.fd; do
-		truncate -s 32M $fw
-		install -Dm644 $fw "$subpkgdir"/usr/share/edk2/riscv/${fw##*/}
-	done
-
-	install -d "$subpkgdir"/usr/share/edk2/riscv
+	truncate -s 32M "$(_out RiscVVirtQemu)"/FV/*.fd
+	install -Dm644 "$(_out RiscVVirtQemu)"/FV/*.fd \
+		-t "$subpkgdir"/usr/share/edk2/riscv/
 }
 
 pyc() {
 	default_pyc
 
-	local IFS=$'\n'
-	amove $(find usr/share/edk2/Python -type d -name __pycache__)
+	local dir
+	find usr/share/edk2/Python -type d -name __pycache__ -prune | while read -r dir; do
+		amove "$dir"
+	done
 }
 
 sha512sums="
