@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Natanael Copa <ncopa@alpinelinux.org>
+Date: Sun, 20 Dec 2026 15:05:40 +0100
+Subject: [PATCH 1/2] persistent-storage: don't parse tags from inside labels
+
+busybox blkid prints labels verbatim and never prints PARTUUID, so a
+label like 'x PARTUUID="../../pwn' was parsed as a PARTUUID, and as
+by-partuuid and by-uuid names were not checked, a symlink could be
+created anywhere on the filesystem.
+
+Only match a tag at the start of the blkid output or right after the
+previous tag's closing quote. As a label containing a quote can still
+fake a tag, skip by-* symlink names that contain a slash or are "." or
+"..".
+
+ref: https://gitlab.alpinelinux.org/alpine/mdev-conf/-/work_items/8
+---
+ persistent-storage            | 34 ++++++-------
+ tests/persistent-storage_test | 91 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 108 insertions(+), 17 deletions(-)
+
+diff --git a/persistent-storage b/persistent-storage
+index ef89ba5..1c659d1 100644
+--- a/persistent-storage
++++ b/persistent-storage
+@@ -26,7 +26,19 @@ blkid_encode_string() {
+ }
+ 
+ blkid_tag() {
+-	printf '%s\n' "$1" | sed -n "s/.*[[:space:]]$2=\"\\([^\"]*\\)\".*/\\1/p"
++	# Only match a tag right after the "/dev/xxx:" prefix or right after
++	# the closing quote of the previous tag, so tag-like text inside a
++	# device-controlled label (e.g. 'x PARTUUID="../..') is not picked up.
++	printf '%s\n' "$1" | LC_ALL=C sed -n -E "s/^([^:]*:|.*\") $2=\"([^\"]*)\".*/\\2/p"
++}
++
++disk_by_symlink() {
++	# $2 must be a single path component inside disk/$1/
++	case "$2" in
++		""|.|..|*/*) return;;
++	esac
++	mkdir -p disk/$1
++	symlink_action ../../$MDEV disk/$1/"$2"
+ }
+ 
+ : ${SYSFS:=/sys}
+@@ -115,22 +127,10 @@ if [ -n "$serial" ]; then
+ fi
+ 
+ # by-label, by-partlabel, by-partuuid, by-uuid symlinks
+-if [ -n "$LABEL" ]; then
+-	mkdir -p disk/by-label
+-	symlink_action ../../$MDEV disk/by-label/"$(blkid_encode_string "$LABEL")"
+-fi
+-if [ -n "$PARTLABEL" ]; then
+-	mkdir -p disk/by-partlabel
+-	symlink_action ../../$MDEV disk/by-partlabel/"$(blkid_encode_string "$PARTLABEL")"
+-fi
+-if [ -n "$PARTUUID" ]; then
+-	mkdir -p disk/by-partuuid
+-	symlink_action ../../$MDEV disk/by-partuuid/"$PARTUUID"
+-fi
+-if [ -n "$UUID" ]; then
+-	mkdir -p disk/by-uuid
+-	symlink_action ../../$MDEV disk/by-uuid/"$UUID"
+-fi
++[ -n "$LABEL" ] && disk_by_symlink by-label "$(blkid_encode_string "$LABEL")"
++[ -n "$PARTLABEL" ] && disk_by_symlink by-partlabel "$(blkid_encode_string "$PARTLABEL")"
++disk_by_symlink by-partuuid "$PARTUUID"
++disk_by_symlink by-uuid "$UUID"
+ 
+ # nvme EBS storage symlinks
+ if [ "${MDEV#nvme}" != "$MDEV" ] && [ "$model" = "Amazon_Elastic_Block_Store" ] && command -v nvme >/dev/null; then
+diff --git a/tests/persistent-storage_test b/tests/persistent-storage_test
+index 8853354..c93ee6c 100755
+--- a/tests/persistent-storage_test
++++ b/tests/persistent-storage_test
+@@ -19,6 +19,9 @@ init_tests \
+ 	persistent_storage_by_partuuid_env \
+ 	persistent_storage_by_uuid \
+ 	persistent_storage_blkid_no_eval \
++	persistent_storage_blkid_tag_in_label \
++	persistent_storage_blkid_quote_in_label \
++	persistent_storage_by_label_dotdot \
+ 	persistent_storage_ebs \
+ 	persistent_storage_usbdisk_symlink \
+ 	persistent_storage_usbdisk_partition_symlink
+@@ -461,3 +464,91 @@ persistent_storage_usbdisk_partition_symlink_body() {
+ 	atf_check -o match:"sdc1" \
+ 		readlink usbdisk
+ }
++
++persistent_storage_blkid_tag_in_label_body() {
++	# busybox blkid prints labels verbatim and never prints PARTUUID, so
++	# a tag inside the label must not be picked up
++	cat <<-EOF > blkid
++	#!/bin/sh
++	# blkid mock
++	case \$1 in
++		/dev/sda1)
++		echo '/dev/sda1: LABEL="x PARTUUID="../../pwn" UUID="1234-ABCD" TYPE="vfat"'
++		;;
++		/dev/sda2)
++		echo '/dev/sda2: LABEL="y UUID="../../pwn2" TYPE="ext4"'
++		;;
++	esac
++	EOF
++	chmod +x blkid
++	export PATH="$PWD:$PATH"
++
++	MDEV=sda1 ACTION=add atf_check \
++		sh $mdevscript
++	MDEV=sda2 ACTION=add atf_check \
++		sh $mdevscript
++	atf_check -s not-exit:0 \
++		test -e disk/by-partuuid
++	atf_check -s not-exit:0 \
++		test -L pwn
++	atf_check -s not-exit:0 \
++		test -L pwn2
++	atf_check -o match:"sda1" \
++		readlink disk/by-uuid/1234-ABCD
++	atf_check -o inline:"1234-ABCD\n" \
++		ls disk/by-uuid
++}
++
++persistent_storage_blkid_quote_in_label_body() {
++	# a label with a closing quote cannot be told apart from a real tag,
++	# but no symlink may be created outside disk/by-*/
++	cat <<-EOF > blkid
++	#!/bin/sh
++	# blkid mock
++	case \$1 in
++		/dev/sda1)
++		echo '/dev/sda1: LABEL="x" PARTUUID="../../pwn" UUID="1234-ABCD" TYPE="vfat"'
++		;;
++	esac
++	EOF
++	chmod +x blkid
++	export PATH="$PWD:$PATH"
++
++	MDEV=sda1 ACTION=add atf_check \
++		sh $mdevscript
++	atf_check -s not-exit:0 \
++		test -L pwn
++	atf_check -s not-exit:0 \
++		test -e disk/by-partuuid
++
++	# same for PARTUUID from the environment
++	PARTUUID="../../pwn3" MDEV=sda2 ACTION=add atf_check \
++		sh $mdevscript
++	atf_check -s not-exit:0 \
++		test -L pwn3
++	atf_check -s not-exit:0 \
++		test -e disk/by-partuuid
++}
++
++persistent_storage_by_label_dotdot_body() {
++	cat <<-EOF > blkid
++	#!/bin/sh
++	# blkid mock
++	case \$1 in
++		/dev/sda1)
++		echo '/dev/sda1: LABEL=".." UUID="." TYPE="ext4"'
++		;;
++	esac
++	EOF
++	chmod +x blkid
++	export PATH="$PWD:$PATH"
++
++	MDEV=sda1 ACTION=add atf_check \
++		sh $mdevscript
++	atf_check -s not-exit:0 \
++		test -L disk/sda1
++	atf_check -s not-exit:0 \
++		test -L disk/by-label/sda1
++	atf_check -s not-exit:0 \
++		test -L disk/by-uuid/sda1
++}
+-- 
+2.56.1
+
