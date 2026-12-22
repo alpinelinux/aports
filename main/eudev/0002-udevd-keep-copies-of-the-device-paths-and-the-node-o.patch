@@ -1,0 +1,90 @@
+From 159998648ea32b7f928981a9ad46bc0cddfb41ed Mon Sep 17 00:00:00 2001
+From: Boian Bonev <bbonev@ipacct.com>
+Date: Mon, 5 Oct 2026 08:03:40 +0300
+Subject: [PATCH 2/2] udevd: keep copies of the device paths and the node of a
+ queued event
+
+event_queue_insert() kept pointers to the devpath, the old devpath and
+the device node of the event's device, which is_devpath_busy() compares
+for every later event. They are strings of the device, so anything that
+changes the device frees them while the event is queued. Until the
+previous commit, udev_device_get_devtype() in udev_monitor_send_device()
+did that: it read the uevent file and replaced the device node, which
+is_devpath_busy() then read after it was freed.
+
+Copy the three strings into the event and free them with it, so that
+the queue does not depend on what the libudev getters do with the
+device. The event has its own copies of the device number and the
+ifindex already. This deviates from systemd a446e8ff2c, which keeps
+pointers into the sd_device of the event as well, but that does not
+change once it is sealed.
+
+Tested in KVM with AddressSanitizer: with this change alone, without
+the previous one, udevd no longer reads the freed device node when it
+passes several events of char devices to idle workers.
+
+(cherry picked from commit ff2eb096dee630bc6f810c71302775ebded7e146)
+---
+ src/udev/udevd.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/udev/udevd.c b/src/udev/udevd.c
+index 93d9466e0d2d..51e77e7f588c 100644
+--- a/src/udev/udevd.c
++++ b/src/udev/udevd.c
+@@ -95,9 +95,11 @@ struct event {
+         enum event_state state;
+         unsigned long long int delaying_seqnum;
+         unsigned long long int seqnum;
+-        const char *devpath;
+-        const char *devpath_old;
+-        const char *devnode;
++        /* copies, so that nothing that changes the device, e.g. a getter that reads its uevent file, frees
++         * the strings that is_devpath_busy() compares */
++        char *devpath;
++        char *devpath_old;
++        char *devnode;
+         dev_t devnum;
+         int ifindex;
+         bool is_block;
+@@ -144,6 +146,9 @@ static void event_free(struct event *event) {
+         if (event->worker)
+                 event->worker->event = NULL;
+ 
++        free(event->devpath);
++        free(event->devpath_old);
++        free(event->devnode);
+         free(event);
+ }
+ 
+@@ -482,8 +487,14 @@ static void event_run(struct event *event) {
+ }
+ 
+ static int event_queue_insert(struct udev_device *dev) {
++        _cleanup_free_ char *devpath = NULL, *devpath_old = NULL, *devnode = NULL;
+         struct event *event;
+ 
++        if (free_and_strdup(&devpath, udev_device_get_devpath(dev)) < 0 ||
++            free_and_strdup(&devpath_old, udev_device_get_devpath_old(dev)) < 0 ||
++            free_and_strdup(&devnode, udev_device_get_devnode(dev)) < 0)
++                return log_oom();
++
+         event = new0(struct event, 1);
+         if (event == NULL)
+                 return -1;
+@@ -493,9 +504,9 @@ static int event_queue_insert(struct udev_device *dev) {
+         event->dev_kernel = udev_device_shallow_clone(dev);
+         udev_device_copy_properties(event->dev_kernel, dev);
+         event->seqnum = udev_device_get_seqnum(dev);
+-        event->devpath = udev_device_get_devpath(dev);
+-        event->devpath_old = udev_device_get_devpath_old(dev);
+-        event->devnode = udev_device_get_devnode(dev);
++        event->devpath = TAKE_PTR(devpath);
++        event->devpath_old = TAKE_PTR(devpath_old);
++        event->devnode = TAKE_PTR(devnode);
+         event->devnum = udev_device_get_devnum(dev);
+         event->is_block = streq("block", udev_device_get_subsystem(dev));
+         event->ifindex = udev_device_get_ifindex(dev);
+-- 
+2.55.0.dirty
+
