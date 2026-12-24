@@ -1,0 +1,53 @@
+Detect that the process is dead when process_vm_readv() is not available
+
+Containers may block process_vm_readv(). The fallback reads /proc/PID/mem,
+which returns 0 bytes when the process has exited, and profiling.sampling
+then waited forever for a process that was only a zombie.
+
+Report ESRCH, as process_vm_readv() does. This made test_profiling hang.
+
+--- a/Python/remote_debug.h
++++ b/Python/remote_debug.h
+@@ -1181,6 +1181,28 @@
+     return 0;
+ }
+ 
++// An exited process that has not been waited for yet is still a valid PID.
++static int
++is_process_dead(pid_t pid)
++{
++    char buf[512];
++    sprintf(buf, "/proc/%d/stat", (int)pid);
++    int fd = open(buf, O_RDONLY | O_CLOEXEC);
++    if (fd == -1) {
++        return errno == ENOENT;
++    }
++    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    int err = errno;
++    close(fd);
++    if (n <= 0) {
++        return n < 0 && err == ESRCH;
++    }
++    buf[n] = '\0';
++    // The state follows the command name, which may contain anything.
++    const char *p = strrchr(buf, ')');
++    return p != NULL && p[1] == ' ' && (p[2] == 'Z' || p[2] == 'X');
++}
++
+ // Why is pwritev not guarded? Except on Android API level 23 (no longer
+ // supported), HAVE_PROCESS_VM_READV is sufficient.
+ static int
+@@ -1217,6 +1239,13 @@
+         }
+ 
+         if (read_bytes == 0) {
++            // The address space is gone. Tell our caller if the process is
++            // dead, like process_vm_readv() does.
++            if (is_process_dead(handle->pid)) {
++                errno = ESRCH;
++                PyErr_SetFromErrno(PyExc_OSError);
++                return -1;
++            }
+             PyErr_Format(PyExc_OSError,
+                 "preadv returned 0 bytes for PID %d at address 0x%lx "
+                 "(size %zu, partial read %zd bytes)",

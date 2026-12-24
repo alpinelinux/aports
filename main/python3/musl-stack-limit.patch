@@ -1,0 +1,130 @@
+From 85b9a299294a6029b8a281b62b100e8640a114eb Mon Sep 17 00:00:00 2001
+From: Natanael Copa <ncopa@alpinelinux.org>
+Date: Sat, 26 Dec 2026 08:51:51 +0100
+Subject: [PATCH] Fix main thread stack limit on musl
+
+Linux counts the argument and environment strings towards RLIMIT_STACK,
+but musl reports a stack top below them. With a large environment, deep
+recursion segfaults instead of raising RecursionError.
+
+Use the end of AT_EXECFN to find the real top of the stack, and never
+report less than what is already mapped. This also fixes a crash
+when a child forked from a thread creates a new interpreter.
+---
+ Lib/test/test_sys.py | 31 +++++++++++++++++++++++++++++++
+ Python/ceval.c       | 41 +++++++++++++++++++++++++++++++----------
+ 2 files changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/Lib/test/test_sys.py b/Lib/test/test_sys.py
+index c736fd0c4b6..d383570dd70 100644
+--- a/Lib/test/test_sys.py
++++ b/Lib/test/test_sys.py
+@@ -376,6 +376,37 @@ def f():
+         finally:
+             sys.setrecursionlimit(old_limit)
+ 
++    @support.requires_subprocess()
++    @unittest.skipUnless(sys.platform == "linux" and support.linked_to_musl(),
++                         "requires Linux with musl")
++    def test_main_thread_stack_with_large_environment(self):
++        resource = import_helper.import_module("resource")
++        _, hard = resource.getrlimit(resource.RLIMIT_STACK)
++        if hard != resource.RLIM_INFINITY and hard < 1024 * 1024:
++            self.skipTest("stack limit too low")
++
++        # Set a finite stack limit before Python initializes its stack bounds.
++        launcher = textwrap.dedent("""
++            import os, resource, sys
++            resource.setrlimit(resource.RLIMIT_STACK, (1024 * 1024,) * 2)
++            os.environ["PADDING"] = "x" * (96 * 1024)
++            os.execv(sys.executable, [sys.executable, "-S", "-c", sys.argv[1]])
++        """)
++        # repr() recurses in C. Run it on the initial thread, whose stack
++        # also holds the environment strings.
++        code = textwrap.dedent("""
++            value = None
++            for _ in range(100_000):
++                value = [value]
++            try:
++                repr(value)
++            except RecursionError:
++                pass
++            else:
++                raise AssertionError("expected RecursionError")
++        """)
++        assert_python_ok("-S", "-c", launcher, code)
++
+     @test.support.cpython_only
+     def test_setrecursionlimit_to_depth(self):
+         # Issue #25274: Setting a low recursion limit must be blocked if the
+diff --git a/Python/ceval.c b/Python/ceval.c
+index f7a23eb4f73..b50ff51c7ed 100644
+--- a/Python/ceval.c
++++ b/Python/ceval.c
+@@ -143,6 +143,9 @@ int pthread_attr_destroy(pthread_attr_t *a)
+ #endif
+ 
+ #ifdef _Py_HAVE_UNRELIABLE_PTHREAD_GETATTR_NP
++#if defined(__linux__) && defined(HAVE_SYS_AUXV_H)
++#  include <sys/auxv.h>          // getauxval()
++#endif
+ #ifdef HAVE_SYS_RESOURCE_H
+ #  include <sys/resource.h>
+ #endif
+@@ -152,6 +155,30 @@ int pthread_attr_destroy(pthread_attr_t *a)
+ #ifdef HAVE_UNISTD_H
+ #  include <unistd.h>
+ #endif
++
++static uintptr_t
++main_thread_stack_base(uintptr_t top, rlim_t limit)
++{
++    if (limit == RLIM_INFINITY || limit >= top) {
++        return top - Py_C_STACK_SIZE;
++    }
++#ifdef AT_EXECFN
++    /* musl rounds the address of the auxiliary vector up to a page
++     * boundary. Linux also counts the argument and environment strings
++     * above it towards RLIMIT_STACK. The executable name is the last
++     * string on the initial stack. */
++    const char *execfn = (const char *)getauxval(AT_EXECFN);
++    long page_size = sysconf(_SC_PAGESIZE);
++    if (execfn == NULL || page_size <= 0) {
++        // Only use the stack already mapped.
++        return top;
++    }
++    uintptr_t end = (uintptr_t)execfn + strlen(execfn) + 1;
++    top = Py_MAX(top, _Py_SIZE_ROUND_UP(end, page_size));
++    limit = _Py_SIZE_ROUND_DOWN(limit, page_size);
++#endif
++    return top - limit;
++}
+ #endif
+ 
+ static void
+@@ -192,21 +219,15 @@ hardware_stack_limits(uintptr_t *base, uintptr_t *top, uintptr_t sp)
+ #    ifdef _Py_HAVE_UNRELIABLE_PTHREAD_GETATTR_NP
+         /* pthread_getattr_np on the main thread of a musl process reports
+          * only the part of the stack that is currently mapped, rather than
+-         * the size allowed. The reported top is correct.
++         * the size allowed.
+          * New threads are reported correctly even on musl, so this fallback
+          * only applies to the main thread. */
+         if ((pid_t)syscall(SYS_gettid) == getpid()) {
+             struct rlimit rl;
+             if (getrlimit(RLIMIT_STACK, &rl) == 0) {
+-                /* If there's a reasonable limit set (one that fits in the
+-                 * address space below *top), use that.
+-                 * Otherwise use the compile-time guess */
+-                size_t limit = Py_C_STACK_SIZE;
+-                if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < *top) {
+-                    limit = (size_t)rl.rlim_cur;
+-                }
+-                if (stack_size < limit) {
+-                    stack_addr = (void *)(*top - limit);
++                uintptr_t low = main_thread_stack_base(*top, rl.rlim_cur);
++                if (low < (uintptr_t)stack_addr) {
++                    stack_addr = (void *)low;
+                 }
+             }
+         }
