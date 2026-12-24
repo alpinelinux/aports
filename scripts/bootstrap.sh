@@ -84,13 +84,13 @@ msg() {
 if [ ! -d "$CBUILDROOT" ]; then
 	msg "Creating sysroot in $CBUILDROOT"
 	mkdir -p "$CBUILDROOT/etc/apk/keys"
-	# /etc/apk/keys and ~/.abuild/ can contain files with the same names.
+	# /etc/apk/keys and $ABUILD_USERDIR can contain files with the same names.
 	# if that is the case, cp will abort copying and fail. Then on the next
 	# run of the bootstrap script, 1) the keys are not in the sysroot and
 	# 2) the apk database is not initialized the sysroot
 	# Thus it's unusable at that point and needs to be deleted manually.
 	cp -a /etc/apk/keys/* "$CBUILDROOT/etc/apk/keys"
-	cp -a ~/.abuild/*.pub "$CBUILDROOT/etc/apk/keys"
+	cp -a "${ABUILD_USERDIR:-$HOME/.abuild}"/*.pub "$CBUILDROOT/etc/apk/keys"
 	if [ "$BOOTSTRAP_USR_MERGED" = "1" ]; then
 		mkdir -p "$CBUILDROOT"/usr/lib "$CBUILDROOT"/usr/bin "$CBUILDROOT"/usr/sbin
 		ln -s usr/bin usr/sbin usr/lib "$CBUILDROOT"/
