@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Walther <tederific@gmail.com>
+Date: Thu, 24 Dec 2026 01:55:50 -0700
+Subject: [PATCH] ada: use time64 functions where time_t is wider than long
+ [PR114065]
+
+On 32-bit musl, and on 32-bit glibc with _TIME_BITS=64, the plain names
+clock_gettime, nanosleep, select and so on are legacy entry points that
+take a 32-bit time_t.  The C headers redirect C callers to the time64
+ones, which an Ada pragma Import cannot see, so System.C_Time passes
+64-bit structures to the legacy functions.  With GCC 16.2.0 on 32-bit
+x86, reading a clock then raises CONSTRAINT_ERROR.
+
+Import __gnat_ wrappers from adaint.c, compiled against the headers, when
+the new System.OS_Constants.TIME64_REDIRECTED is set.  Give the Ada
+timespec the size of the C structure and the offset of its tv_nsec: musl
+pads a 32-bit tv_nsec and does not always write the padding.
+
+Nothing changes where TIME64_REDIRECTED is 0.
+
+gcc/ada/ChangeLog:
+
+	PR ada/114065
+	* adaint.c (__gnat_clock_gettime, __gnat_clock_getres)
+	(__gnat_nanosleep, __gnat_gettimeofday)
+	(__gnat_pthread_cond_timedwait, __gnat_select): New functions.
+	* s-oscons-tmplt.c (SIZEOF_timespec, OFFSET_tv_nsec)
+	(TIME64_REDIRECTED): New constants.
+	* libgnat/s-c_time.ads (timespec): Add representation clause.
+	* libgnarl/a-exetim__posix.adb (Clock): Import the wrapper if
+	TIME64_REDIRECTED.
+	* libgnarl/s-osinte__linux.ads (clock_gettime, clock_getres)
+	(pthread_cond_timedwait): Likewise.
+	* libgnat/g-socthi.ads (C_Select): Likewise.
+	* libgnat/s-optide.adb (nanosleep): Likewise.
+	* libgnat/s-osprim__posix.adb (gettimeofday): Likewise.
+
+gcc/testsuite/ChangeLog:
+
+	PR ada/114065
+	* gnat.dg/time64_1.adb: New test.
+---
+ gcc/ada/adaint.c                     | 53 ++++++++++++++++++++++++++++
+ gcc/ada/libgnarl/a-exetim__posix.adb |  5 ++-
+ gcc/ada/libgnarl/s-osinte__linux.ads | 13 +++++--
+ gcc/ada/libgnat/g-socthi.ads         |  4 ++-
+ gcc/ada/libgnat/s-c_time.ads         | 13 +++++++
+ gcc/ada/libgnat/s-optide.adb         |  4 ++-
+ gcc/ada/libgnat/s-osprim__posix.adb  |  5 ++-
+ gcc/ada/s-oscons-tmplt.c             | 39 +++++++++++++++++++++
+ gcc/testsuite/gnat.dg/time64_1.adb   | 34 ++++++++++++++++++
+ 9 files changed, 163 insertions(+), 7 deletions(-)
+ create mode 100644 gcc/testsuite/gnat.dg/time64_1.adb
+
+diff --git a/gcc/ada/adaint.c b/gcc/ada/adaint.c
+index 7147b03..9fc6c52 100644
+--- a/gcc/ada/adaint.c
++++ b/gcc/ada/adaint.c
+@@ -420,6 +420,59 @@ __gnat_current_time (void)
+   return (OS_Time) res;
+ }
+ 
++#if ((defined (_REDIR_TIME64) && _REDIR_TIME64) \
++      || defined (__USE_TIME_BITS64)) && __SIZEOF_LONG__ < 8
++/* The C library keeps the plain names of its time functions for the legacy
++   ABI with a 32-bit time_t and redirects calls to the time64 variants only
++   through its headers (musl on 32-bit targets, glibc with _TIME_BITS=64).
++   An Ada import by plain name would get the legacy function and pass it a
++   64-bit timespec, so the Ada runtime imports these wrappers instead (see
++   TIME64_REDIRECTED in s-oscons-tmplt.c); being compiled against the
++   headers, they reach the right function whatever it is called.  */
++
++#include <pthread.h>
++#include <sys/select.h>
++#include <sys/time.h>
++
++int
++__gnat_clock_gettime (int clock_id, struct timespec *tp)
++{
++  return clock_gettime ((clockid_t) clock_id, tp);
++}
++
++int
++__gnat_clock_getres (int clock_id, struct timespec *res)
++{
++  return clock_getres ((clockid_t) clock_id, res);
++}
++
++int
++__gnat_nanosleep (const struct timespec *rqtp, struct timespec *rmtp)
++{
++  return nanosleep (rqtp, rmtp);
++}
++
++int
++__gnat_gettimeofday (struct timeval *tv, void *tz)
++{
++  return gettimeofday (tv, tz);
++}
++
++int
++__gnat_pthread_cond_timedwait (pthread_cond_t *cond, pthread_mutex_t *mutex,
++			       const struct timespec *abstime)
++{
++  return pthread_cond_timedwait (cond, mutex, abstime);
++}
++
++int
++__gnat_select (int nfds, fd_set *readfds, fd_set *writefds,
++	       fd_set *exceptfds, struct timeval *timeout)
++{
++  return select (nfds, readfds, writefds, exceptfds, timeout);
++}
++#endif
++
+ /* Return the current local time as a string in the ISO 8601 format of
+    "YYYY-MM-DD HH:MM:SS.SS". The returned string is 22 + 1 (NULL) characters
+    long. */
+diff --git a/gcc/ada/libgnarl/a-exetim__posix.adb b/gcc/ada/libgnarl/a-exetim__posix.adb
+index 3d0f360..cc9f943 100644
+--- a/gcc/ada/libgnarl/a-exetim__posix.adb
++++ b/gcc/ada/libgnarl/a-exetim__posix.adb
+@@ -35,6 +35,7 @@ with Ada.Task_Identification;  use Ada.Task_Identification;
+ with Ada.Unchecked_Conversion;
+ 
+ with System.C_Time;
++with System.OS_Constants;
+ with System.OS_Interface; use System.OS_Interface;
+ with System.Tasking;
+ with System.Task_Primitives.Operations; use System.Task_Primitives.Operations;
+@@ -115,7 +116,9 @@ package body Ada.Execution_Time is
+         (clock_id : Interfaces.C.int;
+          tp       : access System.C_Time.timespec)
+          return Interfaces.C.int;
+-      pragma Import (C, clock_gettime, "clock_gettime");
++      pragma Import (C, clock_gettime,
++                     (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                      then "__gnat_clock_gettime" else "clock_gettime"));
+       --  Function from the POSIX.1b Realtime Extensions library
+ 
+       function pthread_getcpuclockid
+diff --git a/gcc/ada/libgnarl/s-osinte__linux.ads b/gcc/ada/libgnarl/s-osinte__linux.ads
+index 641870d..ce69336 100644
+--- a/gcc/ada/libgnarl/s-osinte__linux.ads
++++ b/gcc/ada/libgnarl/s-osinte__linux.ads
+@@ -232,12 +232,16 @@ package System.OS_Interface is
+ 
+    function clock_gettime
+      (clock_id : clockid_t; tp : access C_Time.timespec) return int;
+-   pragma Import (C, clock_gettime, "clock_gettime");
++   pragma Import (C, clock_gettime,
++                  (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                   then "__gnat_clock_gettime" else "clock_gettime"));
+ 
+    function clock_getres
+      (clock_id : clockid_t;
+       res      : access C_Time.timespec) return int;
+-   pragma Import (C, clock_getres, "clock_getres");
++   pragma Import (C, clock_getres,
++                  (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                   then "__gnat_clock_getres" else "clock_getres"));
+ 
+    function sysconf (name : int) return long;
+    pragma Import (C, sysconf);
+@@ -438,7 +442,10 @@ package System.OS_Interface is
+      (cond    : access pthread_cond_t;
+       mutex   : access pthread_mutex_t;
+       abstime : access C_Time.timespec) return int;
+-   pragma Import (C, pthread_cond_timedwait, "pthread_cond_timedwait");
++   pragma Import (C, pthread_cond_timedwait,
++                  (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                   then "__gnat_pthread_cond_timedwait"
++                   else "pthread_cond_timedwait"));
+ 
+    --------------------------
+    -- POSIX.1c  Section 13 --
+diff --git a/gcc/ada/libgnat/g-socthi.ads b/gcc/ada/libgnat/g-socthi.ads
+index 07b91bf..7442363 100644
+--- a/gcc/ada/libgnat/g-socthi.ads
++++ b/gcc/ada/libgnat/g-socthi.ads
+@@ -256,7 +256,9 @@ private
+    pragma Inline (C_Getsockname);
+    pragma Inline (C_Getsockopt);
+    pragma Import (C, C_Listen, "listen");
+-   pragma Import (C, C_Select, "select");
++   pragma Import (C, C_Select,
++                  (if SOSC.TIME64_REDIRECTED /= 0
++                   then "__gnat_select" else "select"));
+    pragma Inline (C_Setsockopt);
+    pragma Import (C, C_Shutdown, "shutdown");
+    pragma Import (C, C_Socketpair, "socketpair");
+diff --git a/gcc/ada/libgnat/s-c_time.ads b/gcc/ada/libgnat/s-c_time.ads
+index bf1b672..3930f98 100644
+--- a/gcc/ada/libgnat/s-c_time.ads
++++ b/gcc/ada/libgnat/s-c_time.ads
+@@ -69,6 +69,19 @@ is
+    end record
+      with Convention => C;
+ 
++   --  The C structure may be larger than its two fields: the padding next to
++   --  a 32-bit tv_nsec (musl, 32-bit target, 64-bit time_t), which the C
++   --  library does not write and which must not be read as part of tv_nsec.
++
++   pragma Warnings (Off, "*bits of*unused");
++   for timespec use record
++      tv_sec  at 0 range 0 .. OS_Constants.SIZEOF_tv_sec * 8 - 1;
++      tv_nsec at OS_Constants.OFFSET_tv_nsec
++        range 0 .. OS_Constants.SIZEOF_tv_nsec * 8 - 1;
++   end record;
++   for timespec'Size use OS_Constants.SIZEOF_timespec * 8;
++   pragma Warnings (On, "*bits of*unused");
++
+    --  All conversion functions truncate the result if it is inexact
+ 
+    function To_Duration (T : timespec) return Duration with Inline;
+diff --git a/gcc/ada/libgnat/s-optide.adb b/gcc/ada/libgnat/s-optide.adb
+index e5d38a9..db7b29e 100644
+--- a/gcc/ada/libgnat/s-optide.adb
++++ b/gcc/ada/libgnat/s-optide.adb
+@@ -39,7 +39,9 @@ is
+ 
+    function nanosleep (rqtp, rmtp : not null access C_Time.timespec)
+                        return Integer;
+-   pragma Import (C, nanosleep, "nanosleep");
++   pragma Import (C, nanosleep,
++                  (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                   then "__gnat_nanosleep" else "nanosleep"));
+ 
+    Request    : aliased C_Time.timespec;
+    Remaind    : aliased C_Time.timespec;
+diff --git a/gcc/ada/libgnat/s-osprim__posix.adb b/gcc/ada/libgnat/s-osprim__posix.adb
+index beb04ee..317f1fa 100644
+--- a/gcc/ada/libgnat/s-osprim__posix.adb
++++ b/gcc/ada/libgnat/s-osprim__posix.adb
+@@ -32,6 +32,7 @@
+ --  This version is for POSIX-like operating systems
+ 
+ with System.C_Time;
++with System.OS_Constants;
+ 
+ package body System.OS_Primitives is
+ 
+@@ -48,7 +49,9 @@ package body System.OS_Primitives is
+       function gettimeofday
+         (Tv : access C_Time.timeval;
+          Tz : System.Address := System.Null_Address) return Integer;
+-      pragma Import (C, gettimeofday, "gettimeofday");
++      pragma Import (C, gettimeofday,
++                     (if System.OS_Constants.TIME64_REDIRECTED /= 0
++                      then "__gnat_gettimeofday" else "gettimeofday"));
+ 
+    begin
+       --  The return codes for gettimeofday are as follows (from man pages):
+diff --git a/gcc/ada/s-oscons-tmplt.c b/gcc/ada/s-oscons-tmplt.c
+index 4102fe9..e4750c5 100644
+--- a/gcc/ada/s-oscons-tmplt.c
++++ b/gcc/ada/s-oscons-tmplt.c
+@@ -147,6 +147,8 @@ pragma Style_Checks ("N");
+ # error Please define TARGET
+ #endif
+ 
++#include <stddef.h>
++
+ #ifndef HAVE_SOCKETS
+ # include <errno.h>
+ #endif
+@@ -1773,8 +1775,45 @@ CNS(MAX_tv_sec, "")
+ */
+ #define SIZEOF_tv_nsec (sizeof (ts.tv_nsec))
+ CND(SIZEOF_tv_nsec, "tv_nsec");
++
++/*
++
++   --  Size of struct timespec and where tv_nsec is in it.  The C library
++   --  may leave padding after (or before) a 32-bit tv_nsec that it does not
++   --  write (musl on a 32-bit target, with its 64-bit time_t), so the Ada
++   --  record has the size of the C structure and tv_nsec at its offset,
++   --  and never reads the padding.  On GNU libc the Ada tv_nsec spans the
++   --  padding (see above), so it follows tv_sec.
++*/
++#define SIZEOF_timespec (sizeof (ts))
++CND(SIZEOF_timespec, "timespec")
++#if defined (__GLIBC__)
++# define OFFSET_tv_nsec (sizeof (ts.tv_sec))
++#else
++# define OFFSET_tv_nsec (offsetof (struct timespec, tv_nsec))
++#endif
++CND(OFFSET_tv_nsec, "offset of tv_nsec")
+ }
+ 
++/*
++
++   --  Whether the C library binds the plain time functions (clock_gettime,
++   --  nanosleep, ...) to legacy entry points that take a 32-bit time_t, and
++   --  its headers redirect every C call to a time64 variant (musl on 32-bit
++   --  targets, glibc built with _TIME_BITS=64; a target with a 64-bit long
++   --  never needs it).  The Ada runtime then calls the __gnat_ wrappers of
++   --  adaint.c, which are compiled against those headers, instead of
++   --  importing the plain names.  0 everywhere else, where the plain names
++   --  are used.
++*/
++#if ((defined (_REDIR_TIME64) && _REDIR_TIME64) \
++      || defined (__USE_TIME_BITS64)) && __SIZEOF_LONG__ < 8
++# define TIME64_REDIRECTED 1
++#else
++# define TIME64_REDIRECTED 0
++#endif
++CND(TIME64_REDIRECTED, "time functions need the __gnat_ wrappers")
++
+ /*
+ 
+    --  Sizes of various data types
+diff --git a/gcc/testsuite/gnat.dg/time64_1.adb b/gcc/testsuite/gnat.dg/time64_1.adb
+new file mode 100644
+index 0000000..b0dcbee
+--- /dev/null
++++ b/gcc/testsuite/gnat.dg/time64_1.adb
+@@ -0,0 +1,34 @@
++--  { dg-do run }
++
++--  Clocks and delays must work where the C library's time_t is wider
++--  than long.
++
++with Ada.Calendar;
++with Ada.Real_Time; use Ada.Real_Time;
++
++procedure Time64_1 is
++   Start : constant Time := Clock;
++
++   task Waiter is
++      entry Never;
++   end Waiter;
++
++   task body Waiter is
++   begin
++      select
++         accept Never;
++      or
++         delay 0.05;
++      end select;
++   end Waiter;
++
++begin
++   delay 0.05;
++
++   if Clock - Start < Milliseconds (50)
++     or else Clock - Start > Seconds (30)
++     or else Ada.Calendar.Year (Ada.Calendar.Clock) < 2026
++   then
++      raise Program_Error;
++   end if;
++end Time64_1;
