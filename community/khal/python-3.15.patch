@@ -1,0 +1,138 @@
+Patch-Source: https://github.com/pimutils/khal/pull/1510
+(without the changes to AUTHORS.txt and CHANGELOG.rst)
+
+diff --git a/khal/parse_datetime.py b/khal/parse_datetime.py
+index 7dc22f276..00a7eefc3 100644
+--- a/khal/parse_datetime.py
++++ b/khal/parse_datetime.py
+@@ -55,6 +55,25 @@ def timefstr(dtime_list: list[str], timeformat: str) -> dt.datetime:
+     return dtstart
+ 
+ 
++# directives that set the year themselves (%y %Y %G %c %x) or whose meaning
++# depends on it (%j %U %W)
++_YEAR_DIRECTIVES = re.compile(r"%[yYGgjUWcx]")
++
++
++def _can_add_year(dateformat: str, dtstring: str) -> bool:
++    """whether a year can be appended to `dateformat` and `dtstring` to parse
++    them with strptime() without changing the result
++
++    Formats or input with surrounding whitespace keep the old parsing path,
++    so they fail the same way as before.
++    """
++    return (
++        dateformat == dateformat.strip()
++        and dtstring == dtstring.strip()
++        and not _YEAR_DIRECTIVES.search(dateformat.replace("%%", ""))
++    )
++
++
+ def datetimefstr(
+     dtime_list: list[str],
+     dateformat: str,
+@@ -79,8 +98,13 @@ def datetimefstr(
+         default_day = now.date()
+     parts = dateformat.count(" ") + 1
+     dtstring = " ".join(dtime_list[0:parts])
+-    # only time.strptime can parse the 29th of Feb. if no year is given
+-    dtstart_struct = strptime(dtstring, dateformat)
++    # strptime() without a year is deprecated (an error since Python 3.15) and
++    # cannot parse the 29th of Feb., so parse with a leap year; the actual
++    # year is inferred below
++    if infer_year and _can_add_year(dateformat, dtstring):
++        dtstart_struct = strptime(f"{dtstring} 2000", f"{dateformat} %Y")
++    else:
++        dtstart_struct = strptime(dtstring, dateformat)
+     if (
+         infer_year
+         and dtstart_struct.tm_mon == 2
+diff --git a/tests/parse_datetime_test.py b/tests/parse_datetime_test.py
+index 687ee3c7e..b78d78ddd 100644
+--- a/tests/parse_datetime_test.py
++++ b/tests/parse_datetime_test.py
+@@ -1,4 +1,5 @@
+ import datetime as dt
++import warnings
+ from collections import OrderedDict
+ 
+ import pytest
+@@ -8,6 +9,7 @@
+ from khal.icalendar import new_vevent
+ from khal.parse_datetime import (
+     construct_daynames,
++    datetimefstr,
+     eventinfofstr,
+     guessdatetimefstr,
+     guessrangefstr,
+@@ -546,6 +548,70 @@ def test_leap_year():
+             assert _replace_uid(event).to_ical() == vevent
+ 
+ 
++def test_datetimefstr_without_year_does_not_warn():
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")
++        parsed = datetimefstr(["17.03.", "16:00"], "%d.%m. %H:%M", dt.date(2016, 9, 19))
++        assert parsed == dt.datetime(2017, 3, 17, 16, 0)
++        leap = datetimefstr(["29.02."], "%d.%m.", dt.date(2016, 1, 1), in_future=False)
++        assert leap == dt.datetime(2016, 2, 29)
++        with pytest.raises(ValueError, match="^$"):
++            datetimefstr(["29.02."], "%d.%m.", dt.date(2015, 1, 1))
++
++
++@pytest.mark.parametrize(
++    ("dateformat", "text"),
++    [
++        ("%d.%m.%%Y", "17.03.%Y"),
++        ("%%j %d.%m.", "%j 17.03."),
++        ("%%%d.%m.", "%17.03."),
++    ],
++)
++def test_datetimefstr_escaped_percent_is_not_a_year_directive(dateformat, text):
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")
++        result = datetimefstr(text.split(" "), dateformat, dt.date(2016, 9, 19))
++    assert result == dt.datetime(2017, 3, 17)
++
++
++@pytest.mark.parametrize(
++    ("dateformat", "text", "expected"),
++    [
++        ("%d.%m.%Y", "17.03.2016", dt.datetime(2016, 3, 17)),
++        ("%d.%m.%y", "17.03.16", dt.datetime(2016, 3, 17)),
++        ("%j", "076", dt.datetime(1900, 3, 17)),
++    ],
++)
++def test_datetimefstr_year_directives_still_parsed(dateformat, text, expected):
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")
++        result = datetimefstr([text], dateformat, dt.date(2016, 9, 19), infer_year=False)
++    assert result == expected
++
++
++@pytest.mark.parametrize(
++    ("dtime_list", "dateformat"),
++    [
++        (["17.03."], "%d.%m. "),
++        (["17.03. "], "%d.%m."),
++        ([" 17.03."], "%d.%m."),
++    ],
++)
++@pytest.mark.filterwarnings("ignore::DeprecationWarning")
++def test_datetimefstr_surrounding_whitespace_still_rejected(dtime_list, dateformat):
++    with pytest.raises(ValueError, match="does not match|unconverted|without a year"):
++        datetimefstr(dtime_list, dateformat, dt.date(2016, 9, 19))
++
++
++@pytest.mark.filterwarnings("ignore::DeprecationWarning")
++def test_guessdatetimefstr_dateformat_with_trailing_space_raises_parse_error():
++    locale = dict(LOCALE_BERLIN)
++    locale["dateformat"] = "%d.%m. "
++    locale["datetimeformat"] = "%d.%m. %H:%M"
++    with pytest.raises(DateTimeParseError):
++        guessdatetimefstr(["17.03."], locale, default_day=dt.date(2024, 1, 1))
++
++
+ test_set_description = _create_testcases(
+     # now events where the start date has to be inferred, too
+     # today
