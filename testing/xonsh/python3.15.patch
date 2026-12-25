@@ -1,0 +1,352 @@
+Patch-Source: https://github.com/xonsh/xonsh/pull/6686
+
+From bd8575f806d1c84edc01366665fb1c8682c7af35 Mon Sep 17 00:00:00 2001
+From: doronz88 <doron88@gmail.com>
+Date: Sun, 29 Nov 2026 09:45:33 +0200
+Subject: [PATCH 1/3] feat(parser): support lazy imports (PEP 810) on Python
+ 3.15
+
+Python 3.15 adds the `lazy` soft keyword: `lazy import x` and
+`lazy from x import y`. Xonsh did not parse these as Python and tried to run
+`lazy` as a command.
+
+- `lazy` is a soft keyword token that still works as an ordinary name.
+- A parser class for Python 3.15 accepts the two statements and sets the new
+  `is_lazy` field on import nodes, also for plain imports, so the trees match
+  the ones Python builds.
+- Where a lazy import is allowed is left to the Python compiler.
+- The import completer works after `lazy`.
+---
+ tests/completers/test_python.py |   4 ++
+ tests/parsers/test_v315_llm.py  | 109 ++++++++++++++++++++++++++++++++
+ xonsh/completers/imports.py     |   6 ++
+ xonsh/parser.py                 |   2 +
+ xonsh/parsers/base.py           |   2 +
+ xonsh/parsers/lexer.py          |   5 +-
+ xonsh/parsers/tokenize.py       |   4 ++
+ xonsh/parsers/v315.py           |  23 +++++++
+ 8 files changed, 154 insertions(+), 1 deletion(-)
+ create mode 100644 tests/parsers/test_v315_llm.py
+ create mode 100644 xonsh/parsers/v315.py
+
+diff --git a/tests/completers/test_python.py b/tests/completers/test_python.py
+index 2cd6e68eed..d8917d0d22 100644
+--- a/tests/completers/test_python.py
++++ b/tests/completers/test_python.py
+@@ -106,6 +106,10 @@ def wow(self):
+         ("from pathlib import PurePa", {"PurePath"}),
+         ("from pathlib import PosixPath,PurePa", {"PurePath"}),
+         ("from pathlib import PosixPath PurePa", {"PurePath"}),
++        ("lazy import pathli", {"pathlib"}),
++        ("lazy from pathli", {"pathlib"}),
++        ("lazy from x ", {"import"}),
++        ("lazy from pathlib import PurePa", {"PurePath"}),
+     ],
+ )
+ @pytest.mark.flaky(reruns=2, reruns_delay=2)
+diff --git a/tests/parsers/test_v315_llm.py b/tests/parsers/test_v315_llm.py
+new file mode 100644
+index 0000000000..bf04ef6123
+--- /dev/null
++++ b/tests/parsers/test_v315_llm.py
+@@ -0,0 +1,109 @@
++"""Tests for ``xonsh.parsers.v315``: lazy imports (PEP 810)."""
++
++import ast
++import sys
++
++import pytest
++
++from xonsh.parsers.lexer import Lexer
++
++needs_py315 = pytest.mark.skipif(
++    sys.version_info < (3, 15), reason="lazy imports need Python 3.15+"
++)
++
++
++@needs_py315
++@pytest.mark.parametrize(
++    "inp",
++    [
++        "lazy import x",
++        "lazy import x.y as z, w",
++        "lazy from x import y",
++        "lazy from x.y import z as w, v",
++        "lazy from . import x",
++        "lazy from ..x import (y, z)",
++        "if True:\n    lazy import x",
++        "x = 1; lazy import y",
++        # checked by the compiler, not the parser
++        "lazy from x import *",
++        "def f():\n    lazy import x",
++    ],
++)
++def test_lazy_import(inp, check_stmts):
++    check_stmts(inp, run=False)
++
++
++@needs_py315
++def test_lazy_import_is_lazy(parser):
++    node = parser.parse("lazy import json\n").body[0]
++    assert node.is_lazy == 1
++    ctx = {}
++    exec(compile(parser.parse("lazy import json\n"), "<test>", "exec"), ctx)
++    assert type(ctx["json"]).__name__ == "lazy_import"
++
++
++@needs_py315
++@pytest.mark.parametrize(
++    "inp, msg",
++    [
++        ("def f():\n    lazy import x\n", "inside functions"),
++        ("class A:\n    lazy import x\n", "inside classes"),
++        ("lazy from x import *\n", "not allowed"),
++    ],
++)
++def test_lazy_import_misuse_is_a_syntax_error(inp, msg, parser):
++    with pytest.raises(SyntaxError, match=msg):
++        compile(parser.parse(inp), "<test>", "exec")
++
++
++@pytest.mark.skipif(sys.version_info >= (3, 15), reason="valid on Python 3.15+")
++@pytest.mark.parametrize("inp", ["lazy import x\n", "lazy from x import y\n"])
++def test_lazy_import_is_not_python_before_py315(inp, parser):
++    # Not Python here, so the execer may still run ``lazy`` as a command.
++    with pytest.raises(SyntaxError):
++        parser.parse(inp)
++
++
++@pytest.mark.parametrize(
++    "inp",
++    [
++        "lazy = 1",
++        "lazy = 1; lazy += 1; x = lazy + 1",
++        "lazy = [0]; lazy[0]",
++        "lazy = {}; lazy.update(lazy=1)",
++        "def lazy(lazy=1): return lazy\nlazy(lazy=2)",
++        "lazy: int = 1",
++        "class lazy: lazy = 1\nlazy.lazy",
++        "lazy = lambda lazy: lazy",
++        "for lazy in []: pass",
++    ],
++)
++def test_lazy_is_still_a_name(inp, check_stmts):
++    check_stmts(inp)
++
++
++@pytest.mark.parametrize(
++    "inp", ["import lazy", "from lazy import lazy", "import x as lazy"]
++)
++def test_lazy_as_module_name(inp, check_stmts):
++    check_stmts(inp, run=False)
++
++
++def test_plain_import_matches_python(check_stmts):
++    # On 3.15+ the nodes carry ``is_lazy=0``.
++    check_stmts("import x", run=False)
++    check_stmts("from x import y", run=False)
++    if sys.version_info >= (3, 15):
++        assert ast.parse("import x").body[0].is_lazy == 0
++
++
++def test_lazy_token():
++    lexer = Lexer()
++    lexer.input("lazy import x")
++    assert [t.type for t in lexer] == ["LAZY", "IMPORT", "NAME"]
++
++
++def test_lazy_in_subproc_mode_is_a_word(parser):
++    tree = parser.parse("$[lazy import x]\n")
++    words = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)]
++    assert words[:3] == ["lazy", "import", "x"]
+diff --git a/xonsh/completers/imports.py b/xonsh/completers/imports.py
+index 91e2ac0b46..5206129d16 100644
+--- a/xonsh/completers/imports.py
++++ b/xonsh/completers/imports.py
+@@ -198,6 +198,12 @@ def complete_import(context: CompletionContext):
+     prefix = command.prefix
+     args = command.args
+ 
++    if keyword == "lazy" and arg_index > 1:
++        # PEP 810: ``lazy import x`` / ``lazy from x import y``
++        args = args[1:]
++        keyword = args[0].value
++        arg_index -= 1
++
+     if arg_index == 1 and keyword == "from":
+         # completing module to import
+         return complete_module(prefix)
+diff --git a/xonsh/parser.py b/xonsh/parser.py
+index 702ad669f7..ec048769ee 100644
+--- a/xonsh/parser.py
++++ b/xonsh/parser.py
+@@ -10,6 +10,8 @@
+ def Parser():
+     if os.environ.get("XONSH_RD_PARSER"):
+         from xonsh.parsers.rd_parser import Parser as p
++    elif PYTHON_VERSION_INFO >= (3, 15):
++        from xonsh.parsers.v315 import Parser as p
+     elif PYTHON_VERSION_INFO >= (3, 13):
+         from xonsh.parsers.v313 import Parser as p
+     elif PYTHON_VERSION_INFO > (3, 10):
+diff --git a/xonsh/parsers/base.py b/xonsh/parsers/base.py
+index 1e6685d878..1334ec03e8 100644
+--- a/xonsh/parsers/base.py
++++ b/xonsh/parsers/base.py
+@@ -664,6 +664,7 @@ def __init__(
+             "match",
+             "case",
+             "type",
++            "lazy",
+         ]
+         for rule in tok_rules:
+             self._tok_rule(rule)
+@@ -1073,6 +1074,7 @@ def p_name(self, p):
+              | match_tok
+              | case_tok
+              | type_tok
++             | lazy_tok
+         """
+         p[0] = p[1]
+ 
+diff --git a/xonsh/parsers/lexer.py b/xonsh/parsers/lexer.py
+index 2ddc01eb90..a6958d6906 100644
+--- a/xonsh/parsers/lexer.py
++++ b/xonsh/parsers/lexer.py
+@@ -26,6 +26,7 @@
+     INDENT,
+     IOREDIRECT1,
+     IOREDIRECT2,
++    LAZY,
+     LESS,
+     MATCH,
+     NAME,
+@@ -122,6 +123,8 @@ def token_map():
+     tm[CASE] = "CASE"
+     # python 3.12 (PEP 695) soft keyword
+     tm[TYPE] = "TYPE"
++    # python 3.15 (PEP 810) soft keyword
++    tm[LAZY] = "LAZY"
+     return tm
+ 
+ 
+@@ -145,7 +148,7 @@ def handle_name(state, token):
+     if state["pymode"][-1][0]:
+         if needs_whitespace and not has_whitespace:
+             pass
+-        elif token.string in kwmod.kwlist + ["match", "case", "type"]:
++        elif token.string in kwmod.kwlist + ["match", "case", "type", "lazy"]:
+             typ = token.string.upper()
+         yield _new_token(typ, token.string, token.start)
+     else:
+diff --git a/xonsh/parsers/tokenize.py b/xonsh/parsers/tokenize.py
+index e719b42d59..f9839f9a26 100644
+--- a/xonsh/parsers/tokenize.py
++++ b/xonsh/parsers/tokenize.py
+@@ -162,6 +162,9 @@
+ TYPE = N_TOKENS
+ tok_name[N_TOKENS] = "TYPE"
+ N_TOKENS += 1  # type: ignore
++LAZY = N_TOKENS
++tok_name[N_TOKENS] = "LAZY"
++N_TOKENS += 1  # type: ignore
+ FSTRING_START = N_TOKENS
+ tok_name[N_TOKENS] = "FSTRING_START"
+ N_TOKENS += 1  # type: ignore
+@@ -189,6 +192,7 @@
+     "match": "MATCH",
+     "case": "CASE",
+     "type": "TYPE",
++    "lazy": "LAZY",
+ }
+ 
+ additional_parenlevs = frozenset({"@(", "!(", "![", "$(", "$[", "${", "@$(", "@!("})
+diff --git a/xonsh/parsers/v315.py b/xonsh/parsers/v315.py
+new file mode 100644
+index 0000000000..fa79b8a227
+--- /dev/null
++++ b/xonsh/parsers/v315.py
+@@ -0,0 +1,23 @@
++"""Handles changes since PY315
++
++handle
++- lazy imports (PEP 810)
++"""
++
++from xonsh.parsers.v313 import Parser as ThreeThirteenParser
++
++
++class Parser(ThreeThirteenParser):
++    def p_import_stmt(self, p):
++        """
++        import_stmt    : import_name
++                       | import_from
++                       | lazy_tok import_name
++                       | lazy_tok import_from
++        """
++        # Where a lazy import is allowed (not in functions, classes, try
++        # blocks, nor with ``*``) is checked by the Python compiler.
++        p[0] = node = p[len(p) - 1]
++        node.is_lazy = int(len(p) == 3)
++        if node.is_lazy:
++            node.lineno, node.col_offset = p[1].lineno, p[1].lexpos
+
+From afda576f7cba3f9e9a6bb5caf5fa073198346fc7 Mon Sep 17 00:00:00 2001
+From: doronz88 <doron88@gmail.com>
+Date: Sun, 29 Nov 2026 09:45:33 +0200
+Subject: [PATCH 2/3] test: accept the CalledProcessError message of Python
+ 3.15
+
+Python 3.15 prints the command list without the surrounding quotes.
+---
+ tests/xintegration/test_integrations.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/tests/xintegration/test_integrations.py b/tests/xintegration/test_integrations.py
+index 0654df8d45..f096097224 100644
+--- a/tests/xintegration/test_integrations.py
++++ b/tests/xintegration/test_integrations.py
+@@ -1426,7 +1426,7 @@ def test_raise_subproc_error_with_show_traceback(monkeypatch, interactive):
+     )
+     assert ret != 0
+     assert re.match(
+-        "ls:.*No such file or directory\nsubprocess.CalledProcessError: Command '\\['ls', 'nofile'\\]' returned non-zero exit status .*",
++        "ls:.*No such file or directory\nsubprocess.CalledProcessError: Command '?\\['ls', 'nofile'\\]'? returned non-zero exit status .*",
+         out,
+         re.MULTILINE | re.DOTALL,
+     )
+@@ -1438,7 +1438,7 @@ def test_raise_subproc_error_with_show_traceback(monkeypatch, interactive):
+     )
+     assert ret != 0
+     assert re.match(
+-        "ls.*No such file or directory.*Traceback .*\nsubprocess.CalledProcessError: Command '\\['ls', 'nofile'\\]' returned non-zero exit status .*",
++        "ls.*No such file or directory.*Traceback .*\nsubprocess.CalledProcessError: Command '?\\['ls', 'nofile'\\]'? returned non-zero exit status .*",
+         out,
+         re.MULTILINE | re.DOTALL,
+     )
+
+From 0585b53c8d1d1564bef1254925098ad0ac2170d5 Mon Sep 17 00:00:00 2001
+From: doronz88 <doron88@gmail.com>
+Date: Sun, 29 Nov 2026 09:58:07 +0200
+Subject: [PATCH 3/3] fix(parser): let mypy accept the v313 import in v315
+
+---
+ xonsh/parsers/v315.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/xonsh/parsers/v315.py b/xonsh/parsers/v315.py
+index fa79b8a227..9a08aa917d 100644
+--- a/xonsh/parsers/v315.py
++++ b/xonsh/parsers/v315.py
+@@ -4,7 +4,10 @@
+ - lazy imports (PEP 810)
+ """
+ 
+-from xonsh.parsers.v313 import Parser as ThreeThirteenParser
++# v313 is skipped by mypy as a whole, so it does not see the class there
++from xonsh.parsers.v313 import (  # type: ignore[attr-defined]
++    Parser as ThreeThirteenParser,
++)
+ 
+ 
+ class Parser(ThreeThirteenParser):
