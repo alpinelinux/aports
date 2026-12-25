@@ -1,0 +1,237 @@
+Patch-Source: https://github.com/cpplint/cpplint/pull/478
+without the CHANGELOG.rst change
+From a7d524589b17ed13a9ba3030bfbdd46f87a05c1f Mon Sep 17 00:00:00 2001
+From: SONGQUAN CHEN <215871744+Csq57@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 16:17:08 +1100
+Subject: [PATCH 1/2] fix: replace deprecated commonprefix with path-aware
+ checks
+
+Handle Python 3.15 os.path.commonprefix deprecation without masking
+warnings, and add Git/Hg/SVN and path-boundary regression coverage.
+
+Co-developed with AI assistance; manually verifiable CI results:
+https://github.com/Csq57/ai-python-repository-stabilization-case-study/actions/runs/40160493672
+https://github.com/Csq57/ai-python-repository-stabilization-case-study/actions/runs/40162126587
+---
+ CHANGELOG.rst       |  1 +
+ cpplint.py          | 16 +++++++---------
+ cpplint_unittest.py | 37 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/cpplint.py b/cpplint.py
+index 41c3bb0e..e134c173 100755
+--- a/cpplint.py
++++ b/cpplint.py
+@@ -1788,7 +1788,7 @@ def RepositoryName(self):
+                     root_dir = os.path.dirname(root_dir)
+                     one_up_dir = os.path.dirname(one_up_dir)
+ 
+-                prefix = os.path.commonprefix([root_dir, project_dir])
++                prefix = os.path.commonpath([root_dir, project_dir])
+                 return fullname[len(prefix) + 1 :]
+ 
+             # Not SVN <= 1.6? Try to find a git, hg, or svn top level directory by
+@@ -1809,7 +1809,7 @@ def RepositoryName(self):
+                 or os.path.exists(os.path.join(root_dir, ".hg"))
+                 or os.path.exists(os.path.join(root_dir, ".svn"))
+             ):
+-                prefix = os.path.commonprefix([root_dir, project_dir])
++                prefix = os.path.commonpath([root_dir, project_dir])
+                 return fullname[len(prefix) + 1 :]
+ 
+         # Don't know what to do; header guard warnings may be wrong...
+@@ -7980,14 +7980,12 @@ def _IsParentOrSame(parent, child):
+     if parent == child:
+         return True
+ 
+-    prefix = os.path.commonprefix([parent, child])
+-    if prefix != parent:
++    # Compare complete path components rather than character prefixes.
++    try:
++        return os.path.commonpath([parent, child]) == parent
++    except ValueError:
++        # Windows paths on different drives have no common ancestor.
+         return False
+-    # Note: os.path.commonprefix operates on character basis, so
+-    # take extra care of situations like '/foo/ba' and '/foo/bar/baz'
+-    child_suffix = child[len(prefix) :]
+-    child_suffix = child_suffix.lstrip(os.sep)
+-    return child == os.path.join(prefix, child_suffix)
+ 
+ 
+ def main():
+diff --git a/cpplint_unittest.py b/cpplint_unittest.py
+index fe381a7e..0a3ef1f5 100755
+--- a/cpplint_unittest.py
++++ b/cpplint_unittest.py
+@@ -7414,5 +7414,42 @@ def run_around_tests(pytestconfig: pytest.Config):
+         ErrorCollector(None).VerifyAllCategoriesAreSeen()
+ 
+ 
++def test_is_parent_or_same_uses_complete_path_components(tmp_path):
++    root = tmp_path / "repo"
++    assert cpplint._IsParentOrSame(str(root), str(root))
++    assert cpplint._IsParentOrSame(str(root), str(root / "sub" / "source.cc"))
++    assert cpplint._IsParentOrSame(str(root), str(root / "sub" / ".." / "README.md"))
++    assert not cpplint._IsParentOrSame(str(root), str(tmp_path / "repository" / "x.h"))
++    assert not cpplint._IsParentOrSame(str(root), str(root / ".." / "elsewhere" / "x.h"))
++    assert not cpplint._IsParentOrSame(str(root / "sub"), str(root))
++    if os.name == "nt":
++        assert not cpplint._IsParentOrSame(r"C:\repo", r"D:\repo\foo.cc")
++        assert cpplint._IsParentOrSame(r"C:\Repo", r"c:\repo\sub\foo.cc")
++
++
++@pytest.mark.parametrize(
++    ("metadata", "legacy_svn"),
++    [
++        (".git", False),
++        (".hg", False),
++        (".svn", False),
++        (".svn", True),
++    ],
++)
++def test_file_info_repository_name_without_commonprefix(
++    tmp_path, monkeypatch, metadata, legacy_svn
++):
++    monkeypatch.setattr(cpplint, "_repository", None)
++    root = tmp_path / "repo"
++    source_dir = root / "src"
++    source_dir.mkdir(parents=True)
++    (root / metadata).mkdir()
++    if legacy_svn:
++        (source_dir / ".svn").mkdir()
++    source = source_dir / "example.h"
++    source.write_text("", encoding="utf-8")
++    assert cpplint.FileInfo(str(source)).RepositoryName() == "src/example.h"
++
++
+ if __name__ == "__main__":
+     pytest.main([__file__])
+
+From 4f1aa397a31097586b3b5e604b9936df896e07bc Mon Sep 17 00:00:00 2001
+From: SONGQUAN CHEN <215871744+Csq57@users.noreply.github.com>
+Date: Mon, 26 Oct 2026 21:37:03 +1100
+Subject: [PATCH 2/2] fix: preserve POSIX double-slash paths in repository
+ checks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Address the two verified CodeRabbit and Copilot review findings:
+use pathlib.PurePath.relative_to() for VCS-relative path names,
+avoiding length-based slices and os.path.abspath monkeypatch leakage;
+compare normalized commonpath components for parent checks.
+
+Add POSIX double-slash regression coverage for exclusions and
+Git/Mercurial/SVN layouts, with docstrings and Ruff formatting.
+
+Verified in 12 independent Ubuntu/Windows/macOS × Python 3.10,
+3.13, 3.14 and 3.15.1 jobs; coverage 96.66%, Pylint, Mypy and
+pre-commit passed:
+https://github.com/Csq57/ai-python-repository-stabilization-case-study/actions/runs/40308359839
+---
+ cpplint.py          |  9 ++++-----
+ cpplint_unittest.py | 36 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/cpplint.py b/cpplint.py
+index e134c173..61786337 100755
+--- a/cpplint.py
++++ b/cpplint.py
+@@ -51,6 +51,7 @@
+ import itertools
+ import math  # for log
+ import os
++import pathlib
+ import re
+ import string
+ import sys
+@@ -1788,8 +1789,7 @@ def RepositoryName(self):
+                     root_dir = os.path.dirname(root_dir)
+                     one_up_dir = os.path.dirname(one_up_dir)
+ 
+-                prefix = os.path.commonpath([root_dir, project_dir])
+-                return fullname[len(prefix) + 1 :]
++                return pathlib.PurePath(fullname).relative_to(root_dir).as_posix()
+ 
+             # Not SVN <= 1.6? Try to find a git, hg, or svn top level directory by
+             # searching up from the current path.
+@@ -1809,8 +1809,7 @@ def RepositoryName(self):
+                 or os.path.exists(os.path.join(root_dir, ".hg"))
+                 or os.path.exists(os.path.join(root_dir, ".svn"))
+             ):
+-                prefix = os.path.commonpath([root_dir, project_dir])
+-                return fullname[len(prefix) + 1 :]
++                return pathlib.PurePath(fullname).relative_to(root_dir).as_posix()
+ 
+         # Don't know what to do; header guard warnings may be wrong...
+         return fullname
+@@ -7982,7 +7981,7 @@ def _IsParentOrSame(parent, child):
+ 
+     # Compare complete path components rather than character prefixes.
+     try:
+-        return os.path.commonpath([parent, child]) == parent
++        return os.path.commonpath([parent, child]) == os.path.commonpath([parent])
+     except ValueError:
+         # Windows paths on different drives have no common ancestor.
+         return False
+diff --git a/cpplint_unittest.py b/cpplint_unittest.py
+index 0a3ef1f5..426513b2 100755
+--- a/cpplint_unittest.py
++++ b/cpplint_unittest.py
+@@ -7415,6 +7415,7 @@ def run_around_tests(pytestconfig: pytest.Config):
+ 
+ 
+ def test_is_parent_or_same_uses_complete_path_components(tmp_path):
++    """Check component boundaries and cross-drive behavior."""
+     root = tmp_path / "repo"
+     assert cpplint._IsParentOrSame(str(root), str(root))
+     assert cpplint._IsParentOrSame(str(root), str(root / "sub" / "source.cc"))
+@@ -7439,6 +7440,7 @@ def test_is_parent_or_same_uses_complete_path_components(tmp_path):
+ def test_file_info_repository_name_without_commonprefix(
+     tmp_path, monkeypatch, metadata, legacy_svn
+ ):
++    """Verify Git, Hg, and SVN repository-relative file paths."""
+     monkeypatch.setattr(cpplint, "_repository", None)
+     root = tmp_path / "repo"
+     source_dir = root / "src"
+@@ -7451,5 +7453,39 @@ def test_file_info_repository_name_without_commonprefix(
+     assert cpplint.FileInfo(str(source)).RepositoryName() == "src/example.h"
+ 
+ 
++@pytest.mark.skipif(os.name == "nt", reason="POSIX double-slash paths")
++def test_is_parent_or_same_double_slash_root():
++    """Recognize descendants under a double-slash root but reject siblings."""
++    root = "//tmp/cpplint_repo"
++    assert cpplint._IsParentOrSame(root, "//tmp/cpplint_repo/src/a.h")
++    assert not cpplint._IsParentOrSame(root, "//tmp/cpplint_repository/src/a.h")
++
++
++@pytest.mark.skipif(os.name == "nt", reason="POSIX double-slash paths")
++@pytest.mark.parametrize(
++    ("metadata", "legacy_svn"),
++    [
++        (".git", False),
++        (".hg", False),
++        (".svn", False),
++        (".svn", True),
++    ],
++)
++def test_double_slash_repository_name(tmp_path, monkeypatch, metadata, legacy_svn):
++    """Keep repo-relative names for POSIX double-slash paths with VCS metadata."""
++    monkeypatch.setattr(cpplint, "_repository", None)
++    root = tmp_path / "repo"
++    source_dir = root / "src"
++    source_dir.mkdir(parents=True)
++    (root / metadata).mkdir()
++    if legacy_svn:
++        (source_dir / ".svn").mkdir()
++    source_file = source_dir / "example.h"
++    source_file.write_text("", encoding="utf-8")
++    double_slash_name = "/" + str(source_file)
++    assert double_slash_name.startswith("//")
++    assert cpplint.FileInfo(double_slash_name).RepositoryName() == "src/example.h"
++
++
+ if __name__ == "__main__":
+     pytest.main([__file__])
