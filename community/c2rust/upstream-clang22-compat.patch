@@ -1,0 +1,139 @@
+From 2bb54a49fcc5e4ce5fa405d847b3a4da39992fde Mon Sep 17 00:00:00 2001
+From: akourne <Crocodoctopus@gmail.com>
+Date: Mon, 11 May 2026 13:13:22 -0800
+Subject: [PATCH] transpile, ast-exporter: fix compat with Clang 22
+
+Clang 22 removes `ElaboratedType` and now represents `size_t`/`ssize_t`/`ptrdiff_t` using `PredefinedSugarType` (see llvm PR #143653).
+Snapshots are now appended a tag w/ the earliest clang version they pass with; ie clang-22 still tests against `.clang15` snapshots if the
+snapshot doesn't change between versions. Overriding a test to use a different `.clangX` tag can be done by appending the test to
+a table in `snapshots.rs`.
+[rebased onto c2rust 0.22.1; dropped CI, README, snapshot test changes and
+ the build.rs hunk for static linking, which 0001-link-clang-dynamic.patch removes]
+---
+ c2rust-ast-exporter/src/AstExporter.cpp  | 16 ++++++++++++----
+ c2rust-ast-exporter/src/ast_tags.hpp     |  1 +
+ c2rust-build-paths/src/lib.rs            |  3 +++
+ c2rust-transpile/src/c_ast/conversion.rs | 15 +++++++++++++++
+ 4 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/c2rust-ast-exporter/src/AstExporter.cpp b/c2rust-ast-exporter/src/AstExporter.cpp
+index a81634c..af77a72 100644
+--- a/c2rust-ast-exporter/src/AstExporter.cpp
++++ b/c2rust-ast-exporter/src/AstExporter.cpp
+@@ -656,6 +656,7 @@ private:
+         VisitQualType(t);
+     }
+ 
++#if CLANG_VERSION_MAJOR < 22
+     void VisitElaboratedType(const ElaboratedType *T) {
+         auto t = T->desugar();
+         auto qt = encodeQualType(t);
+@@ -664,6 +665,7 @@ private:
+ 
+         VisitQualType(t);
+     }
++#endif
+ 
+     void VisitDecayedType(const DecayedType *T) {
+         auto t = T->desugar();
+@@ -673,6 +675,16 @@ private:
+ 
+         VisitQualType(t);
+     }
++
++#if CLANG_VERSION_MAJOR >= 22
++    void VisitPredefinedSugarType(const clang::PredefinedSugarType *T) {
++        auto t = T->desugar();
++        auto k = T->getKind();
++        encodeType(T, TagPredefinedSugarType,
++                   [k](CborEncoder *local) { cbor_encode_uint(local, uint64_t(k)); });
++        VisitQualType(t);
++    }
++#endif
+ };
+ 
+ class TranslateASTVisitor final
+@@ -2224,8 +2236,6 @@ class TranslateASTVisitor final
+         auto recordAlignment = 0;
+         auto byteSize = 0;
+ 
+-        auto t = D->getTypeForDecl();
+-
+         auto loc = D->getSourceRange();
+         std::vector<void *> childIds;
+         if (def) {
+@@ -2305,8 +2315,6 @@ class TranslateASTVisitor final
+         // They are used in actual code and accepted by compilers, so we cannot
+         // exit early via code like `if (!D->isCompleteDefinition()) return true;`.
+ 
+-        auto t = D->getTypeForDecl();
+-
+         std::vector<void *> childIds;
+         for (auto x : D->enumerators()) {
+             childIds.push_back(x->getCanonicalDecl());
+diff --git a/c2rust-ast-exporter/src/ast_tags.hpp b/c2rust-ast-exporter/src/ast_tags.hpp
+index 3fc9160..30a59be 100644
+--- a/c2rust-ast-exporter/src/ast_tags.hpp
++++ b/c2rust-ast-exporter/src/ast_tags.hpp
+@@ -151,6 +151,7 @@ enum TypeTag {
+ 
+     TagFloat128,
+     TagAtomicType,
++    TagPredefinedSugarType,
+ };
+ 
+ enum StringTypeTag {
+diff --git a/c2rust-build-paths/src/lib.rs b/c2rust-build-paths/src/lib.rs
+index 2362a46..049ee9e 100644
+--- a/c2rust-build-paths/src/lib.rs
++++ b/c2rust-build-paths/src/lib.rs
+@@ -91,6 +91,7 @@ pub fn find_llvm_config() -> Option<PathBuf> {
+         .or_else(|| {
+             // In PATH
+             [
++                "llvm-config-22",
+                 "llvm-config-21",
+                 "llvm-config-20",
+                 "llvm-config-19",
+@@ -109,6 +110,7 @@ pub fn find_llvm_config() -> Option<PathBuf> {
+                 "llvm-config-7.0",
+                 "llvm-config",
+                 // Homebrew install locations on Intel macOS
++                "/usr/local/opt/llvm@22/bin/llvm-config",
+                 "/usr/local/opt/llvm@21/bin/llvm-config",
+                 "/usr/local/opt/llvm@20/bin/llvm-config",
+                 "/usr/local/opt/llvm@19/bin/llvm-config",
+@@ -125,6 +127,7 @@ pub fn find_llvm_config() -> Option<PathBuf> {
+                 "/usr/local/opt/llvm@8/bin/llvm-config",
+                 "/usr/local/opt/llvm/bin/llvm-config",
+                 // Homebrew install locations on Apple Silicon macOS
++                "/opt/homebrew/opt/llvm@22/bin/llvm-config",
+                 "/opt/homebrew/opt/llvm@21/bin/llvm-config",
+                 "/opt/homebrew/opt/llvm@20/bin/llvm-config",
+                 "/opt/homebrew/opt/llvm@19/bin/llvm-config",
+diff --git a/c2rust-transpile/src/c_ast/conversion.rs b/c2rust-transpile/src/c_ast/conversion.rs
+index 59cc7bc..282c6f1 100644
+--- a/c2rust-transpile/src/c_ast/conversion.rs
++++ b/c2rust-transpile/src/c_ast/conversion.rs
+@@ -813,6 +813,21 @@ impl ConversionContext {
+                     self.processed_nodes.insert(new_id, expected_ty);
+                 }
+ 
++                TypeTag::TagPredefinedSugarType => {
++                    let kind = from_value(ty_node.extras[0].clone())
++                        .expect("Predefined sugar type kind not found");
++
++                    // See `clang::PredefinedSugarKind`.
++                    let predef_sugar_ty = match kind {
++                        0 => CTypeKind::Size,
++                        1 => CTypeKind::SSize,
++                        2 => CTypeKind::PtrDiff,
++                        _ => panic!("Predefined sugar type kind {kind} not known"),
++                    };
++                    self.add_type(new_id, not_located(predef_sugar_ty));
++                    self.processed_nodes.insert(new_id, expected_ty);
++                }
++
+                 TypeTag::TagEnumType if expected_ty & OTHER_TYPE != 0 => {
+                     let decl = from_value(ty_node.extras[0].clone()).expect("Enum decl not found");
+                     let decl_new = CDeclId(self.visit_node_type(decl, ENUM_DECL));
